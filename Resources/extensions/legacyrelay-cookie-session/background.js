@@ -43,13 +43,33 @@
     const result = await browser.cookies.set(details);
     if (!result) throw Error("Gecko rejected a cookie");
   }
-  browser.runtime.onMessage.addListener(message => {
+  // Observe the actual outgoing header after request-header modifiers (including
+  // the existing UA Switcher). Retain only UA, never cookies or other headers.
+  const observedUA = new Map();
+  const originOf = value => { try { return new URL(value).origin; } catch (_) { return ""; } };
+  try { browser.webRequest.onSendHeaders.addListener(details => {
+    if (details.tabId < 0 || details.type !== "main_frame") return;
+    const header = (details.requestHeaders || []).find(h =>
+      String(h.name || "").toLowerCase() === "user-agent" &&
+      typeof h.value === "string" && h.value.trim().length);
+    // Clear the previous navigation even if this request contains no UA.
+    observedUA.delete(details.tabId);
+    if (header) observedUA.set(details.tabId, {
+      origin: originOf(details.url), value: header.value
+    });
+  }, {urls:["<all_urls>"], types:["main_frame"]}, ["requestHeaders"]); } catch (_) {}
+  try { browser.tabs.onRemoved.addListener(id => observedUA.delete(id)); } catch (_) {}
+  browser.runtime.onMessage.addListener((message, sender) => {
     if (!message || message.legacyRelayCookieBridgeRequest !== true) return undefined;
     return (async () => {
       const host = String(message.host || "").toLowerCase();
       if (!validHost(host)) return {ok:false, error:"Invalid bookmark hostname"};
       if (message.action === "export") {
-        return {ok:true, cookies:(await current(host)).map(serialize)};
+        const observed = sender && sender.tab ? observedUA.get(sender.tab.id) : undefined;
+        const pageOrigin = originOf(sender && sender.url);
+        const userAgent = observed && observed.origin === pageOrigin && pageOrigin !== ""
+          ? observed.value : "";
+        return {ok:true, cookies:(await current(host)).map(serialize), userAgent};
       }
       if (message.action !== "import") return {ok:false,error:"Unsupported action"};
       const input = message.cookies;

@@ -1261,18 +1261,30 @@ final class ProviderSessionViewController:
     }
 
     private func readObservedBrowserState(completion: @escaping (String, String?) -> Void) {
-        let script = "({ userAgent: navigator.userAgent, language: navigator.language })"
-        webView.evaluateJavaScript(script) { [weak self] value, _ in
-            guard let self = self else { return }
-            var userAgent = self.webView.customUserAgent ?? "native-wkwebview"
+        let browser = webView!
+        let script = "JSON.stringify({userAgent: navigator.userAgent, language: navigator.language})"
+        browser.evaluateJavaScript(script) { value, _ in
             var language: String?
-            if let dictionary = value as? [String: Any] {
-                if let observed = dictionary["userAgent"] as? String, !observed.isEmpty {
-                    userAgent = observed
+            if let raw = value as? String, let data = raw.data(using: .utf8),
+               let decoded = try? JSONSerialization.jsonObject(with: data, options: []),
+               let state = decoded as? [String: Any] {
+                language = state["language"] as? String
+                if let observed = state["userAgent"] as? String,
+                   !observed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    completion(observed, language)
+                    return
                 }
-                language = dictionary["language"] as? String
             }
-            completion(userAgent, language)
+            browser.evaluateJavaScript("typeof navigator.userAgent === 'string' ? navigator.userAgent : ''") { value, _ in
+                if let observed = value as? String,
+                   !observed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    completion(observed, language)
+                    return
+                }
+                // This is the identity already applied to this exact WKWebView,
+                // not a fabricated replacement or a UA from another bookmark.
+                completion(browser.customUserAgent ?? "", language)
+            }
         }
     }
 

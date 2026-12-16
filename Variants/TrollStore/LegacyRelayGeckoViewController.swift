@@ -543,6 +543,10 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
             self?.exportSession()
         })
 
+        sheet.addAction(UIAlertAction(title: "Send to Device", style: .default) { [weak self] _ in
+            self?.sendSessionToDevice()
+        })
+
 
         sheet.addAction(UIAlertAction(
             title: "Clear \(provider.title) Session",
@@ -817,6 +821,10 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
     private func exportSession() {
         beginCookieSessionBridge(action: "export")
+    }
+
+    private func sendSessionToDevice() {
+        beginCookieSessionBridge(action: "exportToDevice")
     }
 
     func documentPicker(
@@ -1136,17 +1144,19 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                 ]
             }
 
-            if action == "export" {
+            if action == "export" || action == "exportToDevice" {
                 return ["action": "export", "host": provider.loginURL.host?.lowercased() ?? ""]
             }
 
             return ["action": "none"]
 
         case "exportResult":
-            guard cookieSessionPendingAction == "export",
+            guard let pendingAction = cookieSessionPendingAction,
+                  (pendingAction == "export" || pendingAction == "exportToDevice"),
                   let cookies = payload["cookies"] as? [[String: Any]] else {
                 return ["ok": false]
             }
+            let sendToDevice = pendingAction == "exportToDevice"
             cookieSessionPendingAction = nil
             cookieSessionPendingCookies = nil
             let normalized: [RelaySessionCookie] = cookies.compactMap { cookie in
@@ -1181,7 +1191,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                         format: "magnistra-session-v1", version: 1,
                         exportedAt: ISO8601DateFormatter().string(from: Date()),
                         profile: profile, cookies: normalized)
-                    self.shareSessionDocument(document, fileName: "MagnistraSession.mgsession")
+                    self.shareSessionDocument(document, fileName: "MagnistraSession.mgsession", sendToDevice: sendToDevice)
                 } else {
                     let document = LegacyRelayExportedSession(
                         format: "legacyrelay-session-v1", version: 1,
@@ -1190,7 +1200,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                         browserProfile: self.provider.browserProfile.rawValue,
                         profile: profile, cookies: normalized)
                     self.shareSessionDocument(document,
-                        fileName: self.provider.identifier == "snapchat" ? "snapchat.mgsession" : "custom.mgsession")
+                        fileName: self.provider.identifier == "snapchat" ? "snapchat.mgsession" : "custom.mgsession", sendToDevice: sendToDevice)
                 }
             }
             return ["ok": true]
@@ -1235,13 +1245,26 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         }
     }
 
-    private func shareSessionDocument<T: Encodable>(_ document: T, fileName: String) {
+    private func shareSessionDocument<T: Encodable>(_ document: T, fileName: String,
+                                                     sendToDevice: Bool = false) {
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let data = try encoder.encode(document)
-            LegacyRelayProtectedSession.export(data, for: provider,
-                                               fileName: fileName, from: self)
+            if sendToDevice {
+                LegacyRelayProtectedSession.exportForTransfer(data, for: provider,
+                    fileName: fileName, from: self) { [weak self] url in
+                    guard let self = self else {
+                        LegacyRelayProtectedSession.cleanupTransferFile(url)
+                        return
+                    }
+                    LegacyRelayMGXTransferViewController.showOptions(from: self,
+                        anchor: self.navigationItem.rightBarButtonItem, fileURL: url)
+                }
+            } else {
+                LegacyRelayProtectedSession.export(data, for: provider,
+                                                   fileName: fileName, from: self)
+            }
         } catch {
             showMessage(title: "Export Failed", message: error.localizedDescription)
         }
