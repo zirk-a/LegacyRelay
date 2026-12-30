@@ -99,6 +99,19 @@ final class LegacyRelayGeckoAddonPopupViewController: UIViewController {
     }
 }
 
+// Reports a page process closed by iOS or by a crash. Held by its controller.
+private final class LegacyRelayGeckoContentObserver: ContentDelegate {
+    weak var owner: LegacyRelayGeckoViewController?
+
+    func onCrash(session: GeckoSession) {
+        owner?.contentProcessEnded(session, reason: "crash")
+    }
+
+    func onKill(session: GeckoSession) {
+        owner?.contentProcessEnded(session, reason: "closed by iOS")
+    }
+}
+
 final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDelegate, AddonMessageDelegate {
 
     private let cookieSessionBridgeID =
@@ -107,6 +120,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         "legacyrelay_cookie_session"
     private var cookieSessionPendingAction: String?
     private var cookieSessionPendingCookies: [[String: Any]]?
+    private var cookieSessionPendingEELStorage: [String: String]?
 
 
 
@@ -114,6 +128,10 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
     private let provider: RelayProvider
     private let geckoView = GeckoView(frame: .zero)
     private var session: GeckoSession
+    private let contentObserver = LegacyRelayGeckoContentObserver()
+    private var contentProcessLost = false
+    private var recentRecoveries: [Date] = []
+    private var backgroundedAt: Date?
 
     private var userAgentSwitcherAddon: Addon?
     private var addonInstallInFlight = false
@@ -127,6 +145,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
     private var initialJITObserver: NSObjectProtocol?
     private var geckoDidStart = false
     private var geckoResetInFlight = false
+    private var clearGeneration = 0
     private var addonPopupPending = false
     private var skipJITForThisLaunch = false
     private var jitFailurePromptShown = false
@@ -251,6 +270,20 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(applicationDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(userAgentApplyFinished),
             name: LegacyRelayUAApplyGate.didFinish,
             object: nil
@@ -284,6 +317,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
             session.setActive(true)
             session.setFocused(true)
             session.setAddonTabActive(true)
+            recoverContentProcessIfNeeded()
             if addonRefreshPending && !geckoResetInFlight && !LegacyRelayUAApplyGate.isApplying {
                 addonRefreshPending = false
                 recreateContentSession()
@@ -298,6 +332,8 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         guard !geckoDidStart, viewIfLoaded?.window != nil else { return }
         geckoDidStart = true
         NSLog("LegacyRelay Gecko startup: opening session")
+        contentObserver.owner = self
+        session.contentDelegate = contentObserver
         session.open()
         NSLog("LegacyRelay Gecko startup: session opened")
         geckoView.session = session
@@ -325,6 +361,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
     }
 
     @objc private func applicationDidBecomeActive() {
+        LegacyRelayBackgroundKeeper.shared.end()
         guard viewIfLoaded?.window != nil, geckoDidStart else {
             return
         }
@@ -332,12 +369,60 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         session.setActive(true)
         session.setFocused(true)
         session.setAddonTabActive(true)
+        recoverContentProcessIfNeeded()
     }
 
+    // Still in the foreground here: the last moment when silent audio may start.
+    // Gecko stays active, since Control Center or a banner also gets here.
     @objc private func applicationWillResignActive() {
+        guard geckoDidStart, viewIfLoaded?.window != nil else { return }
+        LegacyRelayBackgroundKeeper.shared.begin()
+    }
+
+    // iOS forbids drawing in the background, so Gecko must stop here.
+    @objc private func applicationDidEnterBackground() {
         guard geckoDidStart else { return }
+        backgroundedAt = Date()
         session.setFocused(false)
         session.setActive(false)
+        LegacyRelayGeckoLog.write("background jit=" + LegacyRelayJITStatus.state)
+    }
+
+    @objc private func applicationWillEnterForeground() {
+        guard geckoDidStart else { return }
+        let seconds = backgroundedAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
+        backgroundedAt = nil
+        LegacyRelayGeckoLog.write("foreground after=\(seconds)s jit="
+            + LegacyRelayJITStatus.state + " pageLost=\(contentProcessLost)")
+        guard viewIfLoaded?.window != nil else { return }
+        session.setActive(true)
+    }
+
+    fileprivate func contentProcessEnded(_ ended: GeckoSession, reason: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.session === ended else { return }
+            LegacyRelayGeckoLog.write("page process ended: " + reason)
+            self.contentProcessLost = true
+            self.recoverContentProcessIfNeeded()
+        }
+    }
+
+    // A dead page stays black for ever: open a new one, keeping cookies and login.
+    private func recoverContentProcessIfNeeded() {
+        guard contentProcessLost, geckoDidStart, !geckoResetInFlight,
+              initialProviderLoaded, viewIfLoaded?.window != nil,
+              UIApplication.shared.applicationState == .active else { return }
+        contentProcessLost = false
+        recentRecoveries = recentRecoveries.filter { Date().timeIntervalSince($0) < 60 }
+        guard recentRecoveries.count < 3 else {
+            LegacyRelayGeckoLog.write("recovery stopped: too many failures")
+            showSessionNotice("This page keeps closing. Tap the refresh button to try again.")
+            return
+        }
+        recentRecoveries.append(Date())
+        recreateContentSession()
+        showSessionNotice("The page was closed and has been reopened.")
+        LegacyRelayGeckoLog.write("page reopened")
     }
 
     private func configureStartupPanel() {
@@ -720,7 +805,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         }
     }
 
-    private func recreateContentSession() {
+    private func recreateContentSession(loadingProvider: Bool = true) {
         let previous = session
 
         previous.setAddonTabActive(false)
@@ -732,7 +817,9 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
         let replacement = Self.makeContentSession()
         session = replacement
+        contentProcessLost = false
 
+        replacement.contentDelegate = contentObserver
         replacement.open()
         replacement.setActive(true)
         replacement.setFocused(true)
@@ -740,7 +827,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         replacement.setAddonTabActive(true)
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.session === replacement else { return }
-            replacement.load(self.provider.loginURL.absoluteString)
+            replacement.load(loadingProvider ? self.provider.loginURL.absoluteString : "about:blank")
         }
 
         NSLog(
@@ -968,6 +1055,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
     private func importPortableCookies(_ data: Data) {
         let decodedCookies: [RelaySessionCookie]
+        var decodedEELStorage: [String: String] = [:]
         if provider.identifier == "instagram",
            let document = try? JSONDecoder().decode(LegacyMagnistraSession.self, from: data),
            document.format == "magnistra-session-v1", document.version == 1 {
@@ -976,6 +1064,14 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                   document.format == "legacyrelay-session-v1", document.version == 1,
                   (document.provider == provider.identifier || provider.identifier.hasPrefix("saved-")) {
             decodedCookies = document.cookies
+            if LegacyRelaySnapEELStorage.applies(to: provider) {
+                do {
+                    decodedEELStorage = try LegacyRelaySnapEELStorage.validate(document.eelStorage ?? [:])
+                } catch {
+                    showSessionNotice("The Snapchat session contains invalid data.")
+                    return
+                }
+            }
         } else {
             showSessionNotice("Invalid session format for this bookmark.")
             return
@@ -986,10 +1082,15 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
             return
         }
         let now = Date().timeIntervalSince1970
-        let valid = decodedCookies.allSatisfy { cookie -> Bool in
+        let structurallyValid = decodedCookies.allSatisfy { cookie -> Bool in
             let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            // Match the exporter's allowed Snapchat/SnapKit domains only for Snapchat.
+            let matchesSite = LegacyRelaySnapEELStorage.applies(to: provider)
+                ? (domain == "snapchat.com" || domain.hasSuffix(".snapchat.com") ||
+                   domain == "snapkit.com" || domain.hasSuffix(".snapkit.com"))
+                : (host == domain || host.hasSuffix("." + domain))
             guard domain.split(separator: ".").count >= 2,
-                  (host == domain || host.hasSuffix("." + domain)),
+                  matchesSite,
                   !cookie.name.isEmpty, cookie.name.utf8.count <= 1024,
                   cookie.value.utf8.count <= 65536,
                   !cookie.name.contains(";"), !cookie.name.contains("\n"),
@@ -998,15 +1099,25 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                   cookie.path.utf8.count <= 4096,
                   !cookie.sessionOnly || cookie.expires == nil else { return false }
             if let expiry = cookie.expires {
-                return expiry.isFinite && expiry > now && expiry < 253402300800
+                return expiry.isFinite && expiry < 253402300800
             }
             return cookie.sessionOnly
         }
-        guard valid else {
-            showSessionNotice("Session cookies do not match this bookmark or have expired.")
+        guard structurallyValid else {
+            showSessionNotice("Session cookies do not match this bookmark or contain invalid metadata.")
             return
         }
-        let records: [[String: Any]] = decodedCookies.map { cookie in
+        // Expired cookies cannot authenticate a session; skip them,
+        // never import them or allow them to invalidate active cookies.
+        let activeCookies = decodedCookies.filter { cookie in
+            guard let expiry = cookie.expires else { return true }
+            return expiry > now
+        }
+        guard !activeCookies.isEmpty else {
+            showSessionNotice("The session contains no active cookies.")
+            return
+        }
+        let records: [[String: Any]] = activeCookies.map { cookie in
             var record: [String: Any] = [
                 "name": cookie.name, "value": cookie.value,
                 "domain": cookie.domain, "path": cookie.path,
@@ -1016,7 +1127,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
             if let expiry = cookie.expires { record["expires"] = expiry }
             return record
         }
-        beginCookieSessionBridge(action: "import", cookies: records)
+        beginCookieSessionBridge(action: "import", cookies: records, eelStorage: decodedEELStorage)
     }
 
     @objc private func initializeBrowserPreservingSession() {
@@ -1052,6 +1163,8 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         let newSession = Self.makeContentSession()
         session = newSession
         updateStartup("Starting Gecko…")
+        contentProcessLost = false
+        newSession.contentDelegate = contentObserver
         newSession.open()
         geckoView.session = newSession
         newSession.setActive(true)
@@ -1091,38 +1204,62 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
             style: .destructive
         ) { [weak self] _ in
             guard let self = self else { return }
-            guard !self.geckoResetInFlight, self.geckoDidStart else { return }
-            self.geckoResetInFlight = true
-
-            Task { [weak self] in
-                guard let self = self else { return }
-
-                do {
-                    try await GeckoStorageController.clearData(
-                        flags:
-                            GeckoStorageClearFlags.cookies |
-                            GeckoStorageClearFlags.authSessions
-                    )
-
-                    try await GeckoStorageController.clearData(
-                        flags: GeckoStorageClearFlags.domStorages
-                    )
-
-                    await MainActor.run {
-                        self.recreateContentSession()
-                        self.geckoResetInFlight = false
-                        self.showSessionNotice("Session cleared.")
-                    }
-                } catch {
-                    await MainActor.run {
-                        self.geckoResetInFlight = false
-                        self.showSessionNotice("Couldn't clear the session. Please try again.")
-                    }
-                }
-            }
+            self.clearSession()
         })
 
         present(alert, animated: true)
+    }
+
+    // An open page keeps its databases busy, and Gecko may wait for them for
+    // ever. Close it first, then clear, and never block the browser on the result.
+    private func clearSession() {
+        guard geckoDidStart, !geckoResetInFlight else { return }
+        geckoResetInFlight = true
+        clearGeneration += 1
+        let generation = clearGeneration
+        updateStartup("Clearing session…")
+        LegacyRelayGeckoLog.write("clear started")
+        recreateContentSession(loadingProvider: false)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            self?.finishClearing(generation, notice:
+                "Clearing is taking too long. Close and reopen LegacyRelay, then try again.",
+                event: "clear timed out")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            Task { @MainActor [weak self] in
+                do {
+                    try await GeckoStorageController.clearData(
+                        flags: GeckoStorageClearFlags.cookies | GeckoStorageClearFlags.authSessions)
+                    LegacyRelayGeckoLog.write("clear cookies done")
+                    try await GeckoStorageController.clearData(
+                        flags: GeckoStorageClearFlags.domStorages)
+                    self?.finishClearing(generation, notice: "Session cleared.", event: "clear done")
+                } catch {
+                    self?.finishClearing(generation,
+                        notice: "Couldn't clear the session. Please try again.",
+                        event: "clear failed")
+                }
+            }
+        }
+    }
+
+    private func finishClearing(_ generation: Int, notice: String, event: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.clearGeneration == generation else { return }
+            self.clearGeneration += 1 // Only the first outcome counts.
+            LegacyRelayGeckoLog.write(event)
+            self.geckoResetInFlight = false
+            if self.contentProcessLost {
+                self.recreateContentSession(loadingProvider: false)
+            }
+            if self.initialProviderLoaded {
+                self.loadProvider()
+            } else {
+                self.loadInitialProviderWhenReady()
+            }
+            self.showSessionNotice(notice)
+        }
     }
 
 
@@ -1186,11 +1323,13 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
     private func beginCookieSessionBridge(
         action: String,
-        cookies: [[String: Any]]? = nil
+        cookies: [[String: Any]]? = nil,
+        eelStorage: [String: String]? = nil
     ) {
         guard cookieSessionPendingAction == nil else { return }
         cookieSessionPendingAction = action
         cookieSessionPendingCookies = cookies
+        cookieSessionPendingEELStorage = eelStorage
 
         session.setAddonMessageDelegate(
             self,
@@ -1244,7 +1383,8 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                 return [
                     "action": "import",
                     "host": provider.loginURL.host?.lowercased() ?? "",
-                    "cookies": cookieSessionPendingCookies ?? []
+                    "cookies": cookieSessionPendingCookies ?? [],
+                    "eelStorage": cookieSessionPendingEELStorage ?? [:]
                 ]
             }
 
@@ -1263,6 +1403,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
             let sendToDevice = pendingAction == "exportToDevice"
             cookieSessionPendingAction = nil
             cookieSessionPendingCookies = nil
+            cookieSessionPendingEELStorage = nil
             let normalized: [RelaySessionCookie] = cookies.compactMap { cookie in
                 guard let name = cookie["name"] as? String,
                       let value = cookie["value"] as? String,
@@ -1283,6 +1424,16 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                 }
                 return ["ok": false]
             }
+            let eelStorage: [String: String]
+            do {
+                eelStorage = try LegacyRelaySnapEELStorage.validate(
+                    payload["eelStorage"] as? [String: String] ?? [:])
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showSessionNotice("The Snapchat session contains invalid data.")
+                }
+                return ["ok": false]
+            }
             let profile = RelaySessionProfile(
                 type: provider.browserProfile.rawValue,
                 userAgent: payload["userAgent"] as? String ?? "",
@@ -1297,14 +1448,17 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                         profile: profile, cookies: normalized)
                     self.shareSessionDocument(document, fileName: "MagnistraSession.mgsession", sendToDevice: sendToDevice)
                 } else {
-                    let document = LegacyRelayExportedSession(
+                    let isSnap = LegacyRelaySnapEELStorage.applies(to: self.provider)
+                    var document = LegacyRelayExportedSession(
                         format: "legacyrelay-session-v1", version: 1,
                         exportedAt: ISO8601DateFormatter().string(from: Date()),
-                        provider: self.provider.identifier, providerTitle: self.provider.title,
+                        provider: isSnap ? "snapchat" : self.provider.identifier,
+                        providerTitle: isSnap ? "Snapchat" : self.provider.title,
                         browserProfile: self.provider.browserProfile.rawValue,
                         profile: profile, cookies: normalized)
+                    if isSnap { document.eelStorage = eelStorage }
                     self.shareSessionDocument(document,
-                        fileName: self.provider.identifier == "snapchat" ? "snapchat.mgsession" : "custom.mgsession", sendToDevice: sendToDevice)
+                        fileName: isSnap ? "snapchat.mgsession" : "custom.mgsession", sendToDevice: sendToDevice)
                 }
             }
             return ["ok": true]
@@ -1315,6 +1469,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
             cookieSessionPendingAction = nil
             cookieSessionPendingCookies = nil
+            cookieSessionPendingEELStorage = nil
 
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
@@ -1334,6 +1489,7 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
 
             cookieSessionPendingAction = nil
             cookieSessionPendingCookies = nil
+            cookieSessionPendingEELStorage = nil
 
             DispatchQueue.main.async { [weak self] in
                 self?.showMessage(

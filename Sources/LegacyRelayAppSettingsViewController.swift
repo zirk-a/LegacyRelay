@@ -94,7 +94,8 @@ final class LegacyRelayAppSettingsViewController:
         }
 
         return
-            "Turn on LocalDevVPN before enabling JIT. " +
+            "Import a Remote Pairing (RPPairing) file made for this " +
+            "device and turn on LocalDevVPN before enabling JIT. " +
             "LegacyRelay uses Reynard's built-in RPPairing " +
             "backend on the Gecko tab process."
     }
@@ -158,7 +159,8 @@ final class LegacyRelayAppSettingsViewController:
             cell.textLabel?.text =
                 "JIT Status"
             cell.detailTextLabel?.text =
-                jitPreparationStatus ?? LegacyRelayJITStatus.statusText
+                jitPreparationStatus ?? jitStatusDescription
+            cell.detailTextLabel?.numberOfLines = 0
             cell.selectionStyle = .none
             cell.isUserInteractionEnabled = false
         }
@@ -345,6 +347,23 @@ final class LegacyRelayAppSettingsViewController:
         }
     }
 
+    // "Failed" alone does not tell the user what to fix.
+    private var jitStatusDescription: String {
+        let status = LegacyRelayJITStatus.statusText
+        guard LegacyRelayJITStatus.state == "failed",
+              !LegacyRelayJITStatus.detail.isEmpty else { return status }
+        return status + ": " + LegacyRelayJITStatus.detail
+    }
+
+    // A classic Lockdown record has HostID but no Remote Pairing private key.
+    private func isLockdownOnlyPairingFile(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil),
+              let record = plist as? [String: Any] else { return false }
+        return record["HostID"] != nil && record["private_key"] == nil
+    }
+
     private func pairingFileURL() -> URL? {
         guard let documents =
             FileManager.default.urls(
@@ -430,6 +449,13 @@ final class LegacyRelayAppSettingsViewController:
 
             jitPreparationStatus = nil
             tableView.reloadData()
+
+            if isLockdownOnlyPairingFile(destination) {
+                showMessage(
+                    title: "Wrong Pairing File Type",
+                    message: "This looks like a Lockdown pairing file. JIT needs a Remote Pairing (RPPairing) file for this device, for example from idevice_pair."
+                )
+            }
         } catch {
             showMessage(
                 title:

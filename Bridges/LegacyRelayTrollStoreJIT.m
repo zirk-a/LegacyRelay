@@ -5,6 +5,9 @@
 #import <sys/wait.h>
 #import <sys/types.h>
 #import <errno.h>
+#import <signal.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 #include "IOSBootstrap.h"
 
@@ -179,56 +182,133 @@ static void LRReportDisabled(int32_t pid) {
     );
 }
 
-static void LREnableJITForTabPID(int32_t pid) {
-    if (pid <= 0) {
-        return;
-    }
+#define LR_CS_OPS_STATUS 0
+#define LR_CS_DEBUGGED 0x10000000
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
-    NSString *helper =
-        LRPtraceJITPath();
+// Written by the Swift side: app states only, never page data.
+extern void LegacyRelayGeckoLogWrite(const char *event);
 
-    if (helper.length == 0) {
-        NSLog(
-            @"LegacyRelay JIT: ptrace_jit missing for pid=%d",
-            pid
-        );
+// Gecko's page process waits at most 5 seconds for our answer, then runs
+// without JIT until it ends, whatever we report later.
+static const double LRChildWaitLimitMS = 4000.0;
+static const int LRMaximumRestarts = 2;
 
-        LRReportDisabled(pid);
-        return;
-    }
+static int32_t LRReadyPID = 0;
+static int LRRestarts = 0;
 
-    int result = LRSpawnRoot(
-        helper,
-        @[
-            [NSString stringWithFormat:@"%d", pid]
-        ]
-    );
+static dispatch_queue_t LRStateQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.zirka.legacyrelay.ts-jit-state", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
 
-    BOOL enabled =
-        (result == 0);
+static BOOL LRJITWanted(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"LegacyRelay.JIT.enabled"];
+}
 
-    ReportJITStatusForChild(
-        pid,
-        enabled,
-        LRRuntimeInfo()
-    );
+static void LRLog(NSString *event) {
+    LegacyRelayGeckoLogWrite(event.UTF8String);
+}
 
-    NSLog(
-        @"LegacyRelay JIT: pid=%d result=%d enabled=%@",
-        pid,
-        result,
-        enabled ? @"YES" : @"NO"
-    );
-
-    NSUserDefaults *stateDefaults = NSUserDefaults.standardUserDefaults;
-    [stateDefaults setObject:(enabled ? @"active" : @"failed")
-                    forKey:@"LegacyRelay.JIT.state"];
-    [stateDefaults setObject:[NSString stringWithFormat:@"ptrace_jit exit=%d", result]
-                    forKey:@"LegacyRelay.JIT.detail"];
+static void LRPublishState(NSString *state, NSString *detail) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:state forKey:@"LegacyRelay.JIT.state"];
+    [defaults setObject:detail forKey:@"LegacyRelay.JIT.detail"];
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter postNotificationName:
             @"LegacyRelay.JITStatusDidChange" object:nil];
     });
+}
+
+// 1 = JIT is really allowed in that process, 0 = it is not, -1 = unknown.
+static int LRProcessAllowsJIT(int32_t pid) {
+    uint32_t flags = 0;
+    if (csops(pid, LR_CS_OPS_STATUS, &flags, sizeof(flags)) != 0) {
+        return -1;
+    }
+    return (flags & LR_CS_DEBUGGED) != 0 ? 1 : 0;
+}
+
+static BOOL LRHelperCouldNotStart(int result) {
+    return result == EACCES || result == ENOENT || result == ENOEXEC ||
+        result == 126 || result == 127;
+}
+
+static int LRRunHelper(NSString *helper, int32_t pid) {
+    NSArray<NSString *> *arguments = @[[NSString stringWithFormat:@"%d", pid]];
+    int result = LRSpawnRoot(helper, arguments);
+    if (!LRHelperCouldNotStart(result)) {
+        return result;
+    }
+    // Same fallback as upstream Reynard: start the helper from a private copy.
+    NSString *copy = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:helper.lastPathComponent];
+    NSFileManager *files = NSFileManager.defaultManager;
+    [files removeItemAtPath:copy error:nil];
+    if (![files copyItemAtPath:helper toPath:copy error:nil]) {
+        return result;
+    }
+    chmod(copy.fileSystemRepresentation, 0755);
+    LRLog([NSString stringWithFormat:@"jit helper retried from a copy, first result=%d", result]);
+    return LRSpawnRoot(copy, arguments);
+}
+
+static void LREnableJITForTabPID(int32_t pid, CFAbsoluteTime started) {
+    if (pid <= 0) {
+        return;
+    }
+
+    NSString *helper = LRPtraceJITPath();
+    int result = ENOENT;
+    int allowed = 0;
+    if (helper.length > 0) {
+        result = LRRunHelper(helper, pid);
+        allowed = LRProcessAllowsJIT(pid);
+        if (result != 0 || allowed == 0) {
+            usleep(80000);
+            result = LRRunHelper(helper, pid);
+            allowed = LRProcessAllowsJIT(pid);
+        }
+    }
+
+    // Never tell a page to use JIT when iOS does not allow it: it would crash.
+    BOOL enabled = result == 0 && allowed != 0;
+    ReportJITStatusForChild(pid, enabled, LRRuntimeInfo());
+    double elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000.0;
+    BOOL late = elapsed > LRChildWaitLimitMS;
+    LRLog([NSString stringWithFormat:
+        @"jit pid=%d helper=%d allowed=%d ms=%.0f late=%d",
+        pid, result, allowed, elapsed, late]);
+
+    if (enabled && !late) {
+        dispatch_sync(LRStateQueue(), ^{ LRReadyPID = pid; });
+        LRPublishState(@"active", [NSString stringWithFormat:@"Ready in %.0f ms", elapsed]);
+        return;
+    }
+
+    __block BOOL restart = NO;
+    if (LRJITWanted()) {
+        dispatch_sync(LRStateQueue(), ^{
+            if (LRRestarts < LRMaximumRestarts) {
+                LRRestarts++;
+                restart = YES;
+            }
+        });
+    }
+    if (restart) {
+        // This process will never have JIT. End it, so that a new one can.
+        int killed = kill(pid, SIGKILL);
+        LRLog([NSString stringWithFormat:@"jit page process restarted, kill=%d", killed]);
+        usleep(200000);
+        LRPublishState(@"restarting", @"Starting a new page process.");
+        return;
+    }
+    LRPublishState(@"failed", [NSString stringWithFormat:
+        @"helper=%d allowed=%d ms=%.0f", result, allowed, elapsed]);
 }
 
 @interface LegacyRelayTrollStoreJIT : NSObject
@@ -248,8 +328,9 @@ static void LREnableJITForTabPID(int32_t pid) {
         NSNotificationCenter.defaultCenter
         addObserverForName:@"GeckoRuntime.ChildProcessDidStart"
         object:nil
-        queue:NSOperationQueue.mainQueue
+        queue:nil // Never wait for a busy main thread: the page is counting.
         usingBlock:^(NSNotification *notification) {
+            CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
             NSNumber *pidValue =
                 notification.userInfo[@"pid"];
 
@@ -291,7 +372,7 @@ static void LREnableJITForTabPID(int32_t pid) {
                     0
                 ),
                 ^{
-                    LREnableJITForTabPID(pid);
+                    LREnableJITForTabPID(pid, started);
                 }
             );
         }
@@ -322,13 +403,22 @@ void LegacyRelaySetBuiltInJITEnabled(int32_t value) {
     BOOL enabled = value != 0;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setBool:enabled forKey:@"LegacyRelay.JIT.enabled"];
-    [defaults setObject:(enabled ? @"waiting" : @"off")
-                    forKey:@"LegacyRelay.JIT.state"];
-    [defaults setObject:(enabled ? @"Waiting for a Gecko tab process." : @"JIT disabled.")
-                    forKey:@"LegacyRelay.JIT.detail"];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:
-            @"LegacyRelay.JITStatusDidChange" object:nil];
+    __block int32_t ready = 0;
+    dispatch_sync(LRStateQueue(), ^{
+        // Keep the result of a page process that is already running with JIT:
+        // it will not be announced again.
+        if (LRReadyPID > 0 && kill(LRReadyPID, 0) == 0 &&
+            LRProcessAllowsJIT(LRReadyPID) != 0) {
+            ready = LRReadyPID;
+        } else {
+            LRReadyPID = 0;
+        }
     });
+    if (!enabled) {
+        LRPublishState(@"off", @"JIT disabled.");
+    } else if (ready > 0) {
+        LRPublishState(@"active", @"A page process with JIT is already running.");
+    } else {
+        LRPublishState(@"waiting", @"Waiting for a Gecko tab process.");
+    }
 }
-

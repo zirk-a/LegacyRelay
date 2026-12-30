@@ -14,15 +14,23 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. For dis
 
 ## Features
 
-- Instagram and custom HTTPS bookmarks, browser navigation and User-Agent presets.
+- Instagram, Snapchat Web and custom HTTPS bookmarks, with native, Chrome macOS (Desktop) or custom User-Agent for each bookmark.
+- Desktop identities open on a 1280 x 900 canvas that can be panned and zoomed. Snapchat Web uses it by default.
+- Snapchat archives also contain the chat keys needed by compatible applications. Export after your chats have appeared.
 - User-initiated encrypted `.mgsession` import and export compatible with LegacyRelay's MGSESSION2/MGSPAY2 format (Argon2id and XChaCha20-Poly1305).
 - Send to Device using MGX1, Wi-Fi discovery or QR pairing, with explicit six-digit security-code confirmation.
-- No access to cookies from other applications. No plaintext session archive is written.
+- No access to cookies from other applications.
 
-## Compatibility and limitations
+## Compatibility
 
-The initial Android build was compiled, installed and exercised in an Android 14 ARM64 emulator. Physical Android device coverage remains to be established. WebView's GET_COOKIE_INFO capability is required for cookie attributes; only cookies applicable to the bookmark and visited HTTPS URLs on its host are available. Cookies for unvisited paths, partitioned cookies and complete browser profiles are not portable. The archive schema does not preserve all modern cookie attributes. Bookmarks on the same host may share WebView login state. Emulator networking may limit Wi-Fi discovery. Import supports authenticated v2 archives, not legacy unencrypted archives. The interface is currently light mode. Use only your own accounts; protect your session archives and archive credentials. Third-party services may restrict unofficial clients.
+Tested in an Android 14 ARM64 emulator, not yet on a physical device. An up-to-date Android System WebView is required.
+
+- Open the site and log in before exporting: only cookies from pages you have visited are included.
+- Bookmarks on the same site may share the same login.
+- If Wi-Fi discovery does not find the other device, use QR pairing. Discovery may not work in an emulator.
+
+Use only your own accounts, and keep your session archives and their credentials private. Some services may restrict unofficial clients.
 
 ## Credits and license
 
-Derived from LegacyRelay (zirk-a), GPL-3.0. Original app icon and Instagram cover reused. AndroidX WebKit (Apache-2.0), Bouncy Castle (MIT-style license), ZXing and JourneyApps ZXing Android Embedded (Apache-2.0) provide browser compatibility, cryptography and QR scanning. The original LegacyRelay MGSESSION2 and MGX1 implementations are the wire-format references.
+Derived from LegacyRelay (zirk-a), GPL-3.0. Original app icon and Instagram cover reused. The Brotli decoder in `org.brotli.dec` is by the Brotli Authors (MIT, `licenses/brotli.txt`). AndroidX WebKit (Apache-2.0), Bouncy Castle (MIT-style license), ZXing and JourneyApps ZXing Android Embedded (Apache-2.0) provide browser compatibility, cryptography and QR scanning. The original LegacyRelay MGSESSION2 and MGX1 implementations are the wire-format references.

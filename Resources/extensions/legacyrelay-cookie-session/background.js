@@ -5,9 +5,15 @@
     return /^(?=.{4,253}$)[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) &&
       !host.split(".").some(part => part.startsWith("-") || part.endsWith("-"));
   }
+  function snapchatCookieDomain(domain) {
+    return domain === "snapchat.com" || domain.endsWith(".snapchat.com") ||
+           domain === "snapkit.com" || domain.endsWith(".snapkit.com");
+  }
   function inScope(cookie, siteHost) {
     const domain = domainOf(cookie.domain);
-    return validHost(siteHost) && validHost(domain) &&
+    if (!validHost(siteHost) || !validHost(domain)) return false;
+    const snapBookmark = siteHost === "web.snapchat.com" || siteHost === "www.snapchat.com";
+    return snapBookmark ? snapchatCookieDomain(domain) :
       (siteHost === domain || siteHost.endsWith("." + domain));
   }
   function cookieURL(cookie) {

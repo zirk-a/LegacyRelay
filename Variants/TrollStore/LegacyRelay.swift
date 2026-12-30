@@ -22,16 +22,8 @@ enum RelayEngine: String, Codable {
 
 enum RelayBrowserProfile: String, Codable {
     case native
-    case chromeMacOS
-
-    var title: String {
-        switch self {
-        case .native:
-            return "Native WebKit"
-        case .chromeMacOS:
-            return "Chrome • macOS (Desktop)"
-        }
-    }
+    // The raw value is stored in .mgsession archives read by other applications.
+    case desktop = "chromeMacOS"
 }
 
 struct RelayProvider {
@@ -56,10 +48,10 @@ struct RelayProvider {
             title: "Snapchat",
             symbol: "👻",
             loginURL: URL(string: "https://web.snapchat.com/")!,
-            browserProfile: .chromeMacOS,
+            browserProfile: .desktop,
             engine: defaultSnapchatEngine
         )
-    ].filter { $0.identifier != "snapchat" }
+    ]
 
     static var defaultSnapchatEngine: RelayEngine {
         #if LEGACYRELAY_WEBKIT_ONLY
@@ -140,6 +132,7 @@ struct LegacyRelayExportedSession: Codable {
     let browserProfile: String
     let profile: RelaySessionProfile
     let cookies: [RelaySessionCookie]
+    var eelStorage: [String: String]? = nil
 }
 
 struct LegacyRelayPersistedSession: Codable {
@@ -768,6 +761,51 @@ final class ProviderTile: UIControl {
     }
 }
 
+// Common browser runtime used by every WebKit bookmark selecting Safari macOS 26.
+// Does not depend on provider URL/hostname or interfere with its session protocol.
+private enum LegacyRelayDesktopRuntime {
+    static let width: CGFloat = 1280
+    static let height: CGFloat = 900
+
+    static func configure(_ config: WKWebViewConfiguration, script: String) {
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.ignoresViewportScaleLimits = true
+        config.userContentController.addUserScript(WKUserScript(
+            source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    }
+
+    static func layout(host: UIScrollView, canvas: UIView, zoom: String) {
+        let visible = host.bounds.size
+        guard visible.width > 1 && visible.height > 1 else { return }
+        let scale: CGFloat
+        switch zoom {
+        case "fit-width": scale = min(1, visible.width / width)
+        case "actual-size": scale = 1
+        default: scale = min(1, visible.height / height)
+        }
+        if abs(canvas.bounds.width - width) > 0.5 ||
+           abs(canvas.bounds.height - height) > 0.5 {
+            canvas.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        }
+        if abs(canvas.transform.a - scale) > 0.0005 ||
+           abs(canvas.transform.d - scale) > 0.0005 {
+            canvas.transform = CGAffineTransform(scaleX: scale, y: scale)
+        }
+        canvas.layer.position = .zero
+        let content = CGSize(width: ceil(width * scale), height: ceil(height * scale))
+        if host.contentSize != content { host.contentSize = content }
+        host.alwaysBounceHorizontal = content.width > visible.width
+        host.alwaysBounceVertical = content.height > visible.height
+        host.showsHorizontalScrollIndicator = content.width > visible.width
+        host.showsVerticalScrollIndicator = content.height > visible.height
+        let x = min(max(CGFloat(0), host.contentOffset.x), max(CGFloat(0), content.width - visible.width))
+        let y = min(max(CGFloat(0), host.contentOffset.y), max(CGFloat(0), content.height - visible.height))
+        if abs(x - host.contentOffset.x) > 0.5 || abs(y - host.contentOffset.y) > 0.5 {
+            host.setContentOffset(CGPoint(x: x, y: y), animated: false)
+        }
+    }
+}
+
 final class ProviderSessionViewController:
     UIViewController,
     WKNavigationDelegate,
@@ -776,12 +814,16 @@ final class ProviderSessionViewController:
 
     private let provider: RelayProvider
     private var webView: WKWebView!
+    // Shared by all bookmarks using the Safari macOS desktop profile.
+    private var safariDesktopHost: UIScrollView?
+    private var safariDesktopCanvas: UIView?
     private var importedUserAgent: String?
 
-    private let chromeMacUserAgent =
+    // Safari 26 desktop identity: frozen 10_15_7 token per WebKit documentation.
+    private let safariMacOS26UserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-        "AppleWebKit/537.36 (KHTML, like Gecko) " +
-        "Chrome/154.0.0.0 Safari/537.36"
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
+        "Version/26.2 Safari/605.1.15"
 
     init(provider: RelayProvider) {
         self.provider = provider
@@ -807,26 +849,81 @@ final class ProviderSessionViewController:
         rebuildWebView(restorePersistedSession: true)
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateSafariDesktopCanvas()
+    }
+
+    private var desktopZoomPreferenceKey: String {
+        return "LegacyRelay.Desktop.Zoom." + provider.identifier
+    }
+
+    private var desktopZoomPreference: String {
+        return UserDefaults.standard.string(forKey: desktopZoomPreferenceKey) ?? "fit-height"
+    }
+
+    // Keep the desktop surface stable while the visible device bounds change.
+    private func updateSafariDesktopCanvas() {
+        guard shouldUseSafariMacOS26,
+              let host = safariDesktopHost,
+              let canvas = safariDesktopCanvas else { return }
+        LegacyRelayDesktopRuntime.layout(host: host, canvas: canvas,
+                                          zoom: desktopZoomPreference)
+    }
+
+    // Persistent WebKit storage; site data is scoped by origin.
+    // Available in the iOS 15.5 SDK shipped with Xcode 13.4.1.
+    private func desktopSafariStore() -> WKWebsiteDataStore {
+        return WKWebsiteDataStore.default()
+    }
+
+    private var pendingSnapEELStorage: [String: String]?
+
     private func rebuildWebView(restorePersistedSession: Bool) {
         webView?.removeFromSuperview()
+        safariDesktopHost?.removeFromSuperview()
+        safariDesktopHost = nil
+        safariDesktopCanvas = nil
 
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = provider.identifier == "instagram"
-            ? WKWebsiteDataStore.default()
-            : WKWebsiteDataStore.nonPersistent()
+        let usePersistentStore = shouldUseSafariMacOS26 ||
+            provider.identifier == "instagram" || provider.identifier == "snapchat"
+        configuration.websiteDataStore = usePersistentStore
+            ? WKWebsiteDataStore.default() : WKWebsiteDataStore.nonPersistent()
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        if shouldUseChromeMacOS {
-            configuration.defaultWebpagePreferences.preferredContentMode = .desktop
-            configuration.userContentController.addUserScript(
-                WKUserScript(
-                    source: Self.chromeDesktopCompatibilityJavaScript,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: false
-                )
-            )
+        // App-Bound is opt-in at RELEASE PACKAGING, not part of public builds.
+        // Only enable it when the FINAL signed app's Info.plist actually lists this default site.
+        #if LEGACYRELAY_WEBKIT_ONLY
+        if #available(iOS 14.0, *) {
+            let allowed = Bundle.main.object(forInfoDictionaryKey: "WKAppBoundDomains") as? [String] ?? []
+            let builtInDomain: String?
+            switch provider.identifier {
+            case "snapchat": builtInDomain = "snapchat.com"
+            case "instagram": builtInDomain = "instagram.com"
+            default: builtInDomain = nil
+            }
+            if let domain = builtInDomain, allowed.contains(domain) {
+                configuration.limitsNavigationsToAppBoundDomains = true
+            }
+        }
+        #endif
+
+        if shouldUseSafariMacOS26 {
+            LegacyRelayDesktopRuntime.configure(
+                configuration, script: Self.safariMacOS26CompatibilityJavaScript)
+        }
+
+        if LegacyRelaySnapEELStorage.applies(to: provider),
+           let pending = pendingSnapEELStorage {
+            if let script = try? LegacyRelaySnapEELStorage.installScript(pending) {
+                configuration.userContentController.addUserScript(
+                    WKUserScript(source: script, injectionTime: .atDocumentStart,
+                                 forMainFrameOnly: true))
+            }
+            pendingSnapEELStorage = nil
         }
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -834,9 +931,14 @@ final class ProviderSessionViewController:
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = provider.identifier != "instagram"
         webView.translatesAutoresizingMaskIntoConstraints = false
+        if shouldUseSafariMacOS26 {
+            webView.scrollView.contentInsetAdjustmentBehavior = .never
+        }
 
-        if shouldUseChromeMacOS {
-            webView.customUserAgent = chromeMacUserAgent
+        if shouldUseSafariMacOS26 {
+            webView.customUserAgent = safariMacOS26UserAgent
+        } else if let customUserAgent = customWebKitUserAgent {
+            webView.customUserAgent = customUserAgent
         } else if webKitUserAgentPreference == nil,
                   provider.identifier != "instagram",
                   let importedUserAgent = importedUserAgent,
@@ -845,18 +947,52 @@ final class ProviderSessionViewController:
         }
 
         self.webView = webView
-        view.addSubview(webView)
-        NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
-        ])
+        if shouldUseSafariMacOS26 {
+            // Use a fixed UIKit surface with adjustable zoom and panning.
+            let host = UIScrollView()
+            host.contentInsetAdjustmentBehavior = .never
+            host.isDirectionalLockEnabled = true
+            host.delaysContentTouches = false
+            host.alwaysBounceVertical = false
+            host.alwaysBounceHorizontal = true
+            host.showsHorizontalScrollIndicator = true
+            host.showsVerticalScrollIndicator = false
+            host.backgroundColor = .systemBackground
+            host.clipsToBounds = true
+            host.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(host)
+            NSLayoutConstraint.activate([
+                host.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                host.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                host.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+            ])
 
-        if shouldUseChromeMacOS {
-            if #available(iOS 14.0, *) {
-                webView.pageZoom = 0.82
-            }
+            let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 1280, height: 900))
+            canvas.backgroundColor = .systemBackground
+            canvas.layer.anchorPoint = CGPoint(x: 0, y: 0)
+            canvas.layer.position = CGPoint(x: 0, y: 0)
+            host.addSubview(canvas)
+            canvas.addSubview(webView)
+            NSLayoutConstraint.activate([
+                webView.topAnchor.constraint(equalTo: canvas.topAnchor),
+                webView.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
+                webView.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
+                webView.bottomAnchor.constraint(equalTo: canvas.bottomAnchor)
+            ])
+            safariDesktopHost = host
+            safariDesktopCanvas = canvas
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+            updateSafariDesktopCanvas()
+        } else {
+            view.addSubview(webView)
+            NSLayoutConstraint.activate([
+                webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+            ])
         }
 
         if restorePersistedSession,
@@ -867,9 +1003,12 @@ final class ProviderSessionViewController:
                    !userAgent.isEmpty {
                     webView.customUserAgent = userAgent
                 }
-            } else if shouldUseChromeMacOS {
-                importedUserAgent = chromeMacUserAgent
-                webView.customUserAgent = chromeMacUserAgent
+            } else if shouldUseSafariMacOS26 {
+                importedUserAgent = safariMacOS26UserAgent
+                webView.customUserAgent = safariMacOS26UserAgent
+            } else if let customUserAgent = customWebKitUserAgent {
+                importedUserAgent = customUserAgent
+                webView.customUserAgent = customUserAgent
             } else {
                 importedUserAgent = nil
                 webView.customUserAgent = nil
@@ -887,7 +1026,7 @@ final class ProviderSessionViewController:
     }
 
     @objc private func moreTapped() {
-        let sheet = UIAlertController(title: provider.title, message: provider.browserProfile.title, preferredStyle: .actionSheet)
+        let sheet = UIAlertController(title: provider.title, message: webKitUserAgentTitle, preferredStyle: .actionSheet)
 
         sheet.addAction(UIAlertAction(title: "Export Session", style: .default) { [weak self] _ in
             self?.exportSession()
@@ -902,6 +1041,11 @@ final class ProviderSessionViewController:
         sheet.addAction(UIAlertAction(title: "User-Agent…", style: .default) { [weak self] _ in
             self?.showWebKitUserAgentPicker()
         })
+        if shouldUseSafariMacOS26 {
+            sheet.addAction(UIAlertAction(title: "Desktop Zoom…", style: .default) { [weak self] _ in
+                self?.showDesktopZoomPicker()
+            })
+        }
         sheet.addAction(UIAlertAction(title: "Reload Login Page", style: .default) { [weak self] _ in
             self?.loadLogin()
         })
@@ -920,25 +1064,72 @@ final class ProviderSessionViewController:
         return "LegacyRelay.WebKit.UserAgent." + provider.identifier
     }
 
-    private var webKitUserAgentPreference: String? {
-        return UserDefaults.standard.string(
-            forKey: webKitUserAgentPreferenceKey
-        )
+    private var customUserAgentKey: String {
+        return "LegacyRelay.WebKit.CustomUserAgent." + provider.identifier
     }
 
-    private var shouldUseChromeMacOS: Bool {
-        if let preference = webKitUserAgentPreference {
-            return preference == "chrome-macos"
+    // Explicit choice, or the default of a desktop-only site such as Snapchat Web.
+    // Unknown values, including the removed Chrome preset, fall back to the default.
+    private var webKitUserAgentPreference: String? {
+        let stored = UserDefaults.standard.string(forKey: webKitUserAgentPreferenceKey)
+        if stored == "native" || stored == "safari-macos26" { return stored }
+        if stored == "custom", savedCustomUserAgent != nil { return stored }
+        return provider.browserProfile == .desktop ? "safari-macos26" : nil
+    }
+
+    private var savedCustomUserAgent: String? {
+        return Self.validUserAgent(
+            UserDefaults.standard.string(forKey: customUserAgentKey) ?? "")
+    }
+
+    private var customWebKitUserAgent: String? {
+        return webKitUserAgentPreference == "custom" ? savedCustomUserAgent : nil
+    }
+
+    private var webKitUserAgentTitle: String {
+        if shouldUseSafariMacOS26 { return "Safari macOS 26 (Desktop)" }
+        if let custom = customWebKitUserAgent { return custom }
+        if let session = webView?.customUserAgent, !session.isEmpty { return session }
+        return "Native WebKit"
+    }
+
+    // Single-line printable ASCII only: the value becomes an HTTP header.
+    private static func validUserAgent(_ text: String) -> String? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.utf8.count <= 512,
+              value.utf8.allSatisfy({ $0 >= 0x20 && $0 <= 0x7e }) else { return nil }
+        return value
+    }
+
+    private var shouldUseSafariMacOS26: Bool {
+        return webKitUserAgentPreference == "safari-macos26"
+    }
+
+    private func showDesktopZoomPicker() {
+        guard shouldUseSafariMacOS26 else { return }
+        let sheet = UIAlertController(title: "Desktop Zoom", message: "Desktop canvas 1280 × 900",
+                                      preferredStyle: .actionSheet)
+        let choices = [("Fit Height (default)", "fit-height"),
+                       ("Fit Width", "fit-width"),
+                       ("100% Desktop Size", "actual-size")]
+        for (title, value) in choices {
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                UserDefaults.standard.set(value, forKey: self.desktopZoomPreferenceKey)
+                self.updateSafariDesktopCanvas()
+            })
         }
-        return provider.browserProfile == .chromeMacOS
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.barButtonItem = navigationItem.rightBarButtonItem
+        }
+        present(sheet, animated: true)
     }
 
     private func showWebKitUserAgentPicker() {
         let sheet = UIAlertController(
             title: "User-Agent",
-            message: shouldUseChromeMacOS
-                ? "Chrome macOS"
-                : "Native WebKit",
+            message: webKitUserAgentTitle,
             preferredStyle: .actionSheet
         )
 
@@ -950,10 +1141,17 @@ final class ProviderSessionViewController:
         })
 
         sheet.addAction(UIAlertAction(
-            title: "Chrome macOS",
+            title: "Safari macOS 26 (Desktop)",
             style: .default
         ) { [weak self] _ in
-            self?.setWebKitUserAgentPreference("chrome-macos")
+            self?.setWebKitUserAgentPreference("safari-macos26")
+        })
+
+        sheet.addAction(UIAlertAction(
+            title: "Custom…",
+            style: .default
+        ) { [weak self] _ in
+            self?.showCustomUserAgentEditor()
         })
 
         sheet.addAction(UIAlertAction(
@@ -966,6 +1164,51 @@ final class ProviderSessionViewController:
         }
 
         present(sheet, animated: true)
+    }
+
+    private func showCustomUserAgentEditor(draft: String? = nil) {
+        let alert = UIAlertController(
+            title: "Custom User-Agent",
+            message: "Used only by this bookmark. Some websites may stop working or ask you to log in again.",
+            preferredStyle: .alert
+        )
+        let initial = draft ?? savedCustomUserAgent ?? webView?.customUserAgent
+        alert.addTextField { field in
+            field.placeholder = "Mozilla/5.0 …"
+            field.text = initial
+            field.clearButtonMode = .whileEditing
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+            field.spellCheckingType = .no
+            field.smartQuotesType = .no
+            field.smartDashesType = .no
+            field.keyboardType = .asciiCapable
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self, weak alert] _ in
+            guard let self = self else { return }
+            let text = alert?.textFields?.first?.text ?? ""
+            guard let value = Self.validUserAgent(text) else {
+                self.showInvalidUserAgent(draft: text)
+                return
+            }
+            UserDefaults.standard.set(value, forKey: self.customUserAgentKey)
+            self.setWebKitUserAgentPreference("custom")
+        })
+        present(alert, animated: true)
+    }
+
+    private func showInvalidUserAgent(draft: String) {
+        let alert = UIAlertController(
+            title: "Invalid User-Agent",
+            message: "Enter one line of up to 512 standard characters, without accents or emoji.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Edit", style: .default) { [weak self] _ in
+            self?.showCustomUserAgentEditor(draft: draft)
+        })
+        present(alert, animated: true)
     }
 
     private func setWebKitUserAgentPreference(_ value: String) {
@@ -982,7 +1225,7 @@ final class ProviderSessionViewController:
     private func confirmClearSession() {
         let alert = UIAlertController(
             title: "Clear \(provider.title)?",
-            message: "Only this provider's LegacyRelay session will be removed.",
+            message: shouldUseSafariMacOS26 ? "Clears this bookmark session and saved website data for its domain. Other bookmarks on that domain may be affected." : "Only this provider's LegacyRelay session will be removed.",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
@@ -999,6 +1242,42 @@ final class ProviderSessionViewController:
                         return domain == "instagram.com" || domain.hasSuffix(".instagram.com")
                     }
                     store.removeData(ofTypes: types, for: instagramRecords) { [weak self] in
+                        DispatchQueue.main.async {
+                            self?.rebuildWebView(restorePersistedSession: false)
+                        }
+                    }
+                }
+            } else if self.provider.identifier == "snapchat" {
+                let store = self.desktopSafariStore()
+                let types = WKWebsiteDataStore.allWebsiteDataTypes()
+                store.fetchDataRecords(ofTypes: types) { [weak self] records in
+                    let snapchatRecords = records.filter { record in
+                        let domain = record.displayName.lowercased()
+                        return domain == "snapchat.com" || domain.hasSuffix(".snapchat.com") ||
+                               domain == "snapkit.com" || domain.hasSuffix(".snapkit.com")
+                    }
+                    store.removeData(ofTypes: types, for: snapchatRecords) { [weak self] in
+                        DispatchQueue.main.async {
+                            self?.rebuildWebView(restorePersistedSession: false)
+                        }
+                    }
+                }
+            } else if self.shouldUseSafariMacOS26 {
+                let store = self.desktopSafariStore()
+                let types = WKWebsiteDataStore.allWebsiteDataTypes()
+                let originalHost = self.provider.loginURL.host?.lowercased() ?? ""
+                let siteHost = originalHost.hasPrefix("www.")
+                    ? String(originalHost.dropFirst(4)) : originalHost
+                guard !siteHost.isEmpty else {
+                    self.rebuildWebView(restorePersistedSession: false)
+                    return
+                }
+                store.fetchDataRecords(ofTypes: types) { [weak self] records in
+                    let siteRecords = records.filter { record in
+                        let domain = record.displayName.lowercased()
+                        return domain == siteHost || domain.hasSuffix("." + siteHost)
+                    }
+                    store.removeData(ofTypes: types, for: siteRecords) { [weak self] in
                         DispatchQueue.main.async {
                             self?.rebuildWebView(restorePersistedSession: false)
                         }
@@ -1084,14 +1363,34 @@ final class ProviderSessionViewController:
                       generic.cookies.count <= 5000,
                       generic.cookies.allSatisfy({ cookie in
                           let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                          let matchesSite: Bool
+                          if LegacyRelaySnapEELStorage.applies(to: provider) {
+                              matchesSite = domain == "snapchat.com" || domain.hasSuffix(".snapchat.com") ||
+                                            domain == "snapkit.com" || domain.hasSuffix(".snapkit.com")
+                          } else {
+                              matchesSite = host == domain || host.hasSuffix("." + domain)
+                          }
                           return domain.split(separator: ".").count >= 2 &&
-                                 (host == domain || host.hasSuffix("." + domain)) &&
+                                 matchesSite &&
                                  !cookie.name.isEmpty && cookie.name.count <= 1024 &&
                                  cookie.value.count <= 65536 &&
                                  !cookie.name.contains("\n") && !cookie.name.contains(";")
                       }) else {
                     showMessage(title: "Import Failed", message: "Session cookies do not match this website.")
                     return
+                }
+                if LegacyRelaySnapEELStorage.applies(to: provider) {
+                    do {
+                        let records = try LegacyRelaySnapEELStorage.validate(generic.eelStorage ?? [:])
+                        guard authenticatedV2 || records.isEmpty else {
+                            showMessage(title: "Import Failed", message: "This Snapchat session requires an encrypted session file.")
+                            return
+                        }
+                        pendingSnapEELStorage = records
+                    } catch {
+                        showMessage(title: "Import Failed", message: "The Snapchat session contains invalid data.")
+                        return
+                    }
                 }
                 importedUserAgent = generic.profile.userAgent.isEmpty ? nil : generic.profile.userAgent
                 let persisted = LegacyRelayPersistedSession(
@@ -1165,22 +1464,50 @@ final class ProviderSessionViewController:
                         fileName: "MagnistraSession.mgsession", sendToDevice: sendToDevice
                     )
                 } else {
-                    let document = LegacyRelayExportedSession(
-                        format: "legacyrelay-session-v1",
-                        version: 1,
-                        exportedAt: ISO8601DateFormatter().string(from: Date()),
-                        provider: self.provider.identifier,
-                        providerTitle: self.provider.title,
-                        browserProfile: self.provider.browserProfile.rawValue,
-                        profile: profile,
-                        cookies: encoded
-                    )
-                    self.writeAndShare(
-                        document,
-                        fileName: self.provider.identifier == "snapchat" ? "snapchat.mgsession" : "custom.mgsession", sendToDevice: sendToDevice
-                    )
+                    let isSnap = LegacyRelaySnapEELStorage.applies(to: self.provider)
+                    let share: ([String: String]?) -> Void = { eelStorage in
+                        var document = LegacyRelayExportedSession(
+                            format: "legacyrelay-session-v1", version: 1,
+                            exportedAt: ISO8601DateFormatter().string(from: Date()),
+                            provider: isSnap ? "snapchat" : self.provider.identifier,
+                            providerTitle: isSnap ? "Snapchat" : self.provider.title,
+                            browserProfile: self.provider.browserProfile.rawValue,
+                            profile: profile, cookies: encoded)
+                        document.eelStorage = eelStorage
+                        self.writeAndShare(document,
+                            fileName: isSnap ? "snapchat.mgsession" : "custom.mgsession",
+                            sendToDevice: sendToDevice)
+                    }
+                    if isSnap {
+                        self.readSnapEELStorage { result in
+                            switch result {
+                            case .success(let records): share(records)
+                            case .failure:
+                                self.showMessage(title: "Export Failed",
+                                    message: "Could not access Snapchat session data. Reload Snapchat Web and try again.")
+                            }
+                        }
+                    } else { share(nil) }
                 }
             }
+        }
+    }
+
+    private func readSnapEELStorage(
+        completion: @escaping (Result<[String: String], Error>) -> Void
+    ) {
+        // Snapchat Web's authenticated application may run on www.snapchat.com/web.
+        let snapHost = webView.url?.host?.lowercased()
+        guard webView.url?.scheme?.lowercased() == "https",
+              (snapHost == "web.snapchat.com" || snapHost == "www.snapchat.com") else {
+            completion(.failure(NSError(domain: "LegacyRelay.SnapEEL", code: 2)))
+            return
+        }
+        webView.evaluateJavaScript(LegacyRelaySnapEELStorage.readScript) { value, error in
+            do {
+                if let error = error { throw error }
+                completion(.success(try LegacyRelaySnapEELStorage.decodeReadResult(value)))
+            } catch { completion(.failure(error)) }
         }
     }
 
@@ -1301,7 +1628,7 @@ final class ProviderSessionViewController:
 
     private func relevantCookie(_ cookie: HTTPCookie) -> Bool {
         let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if provider.identifier == "snapchat" {
+        if LegacyRelaySnapEELStorage.applies(to: provider) {
             return domain == "snapchat.com" || domain.hasSuffix(".snapchat.com") ||
                    domain == "snapkit.com" || domain.hasSuffix(".snapkit.com")
         }
@@ -1409,201 +1736,97 @@ final class ProviderSessionViewController:
 
     
 
-    private static let chromeDesktopCompatibilityJavaScript = #"""
-    (function() {
-      function define(target, key, value) {
+    // WKWebView still runs iOS WebKit, not actual macOS Safari.
+    private static let safariMacOS26CompatibilityJavaScript = #"""
+    (function () {
+      var ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15';
+      function override(name, value) {
         try {
-          Object.defineProperty(target, key, {
-            configurable: true,
-            get: function() { return value; }
+          Object.defineProperty(navigator, name, {
+            configurable: true, get: function () { return value; }
           });
         } catch (_) {}
       }
+      override('userAgent', ua);
+      override('appVersion', ua.replace(/^Mozilla\//, ''));
+      override('platform', 'MacIntel');
+      override('vendor', 'Apple Computer, Inc.');
+      override('maxTouchPoints', 0);
 
-      try {
-        define(navigator, 'platform', 'MacIntel');
-        define(navigator, 'vendor', 'Google Inc.');
-        define(navigator, 'maxTouchPoints', 0);
-        define(navigator, 'webdriver', undefined);
-        define(navigator, 'hardwareConcurrency', 8);
-        define(navigator, 'deviceMemory', 8);
-        define(navigator, 'standalone', undefined);
-      } catch (_) {}
 
-      try {
-        var navProto = Object.getPrototypeOf(navigator);
-        define(navProto, 'platform', 'MacIntel');
-        define(navProto, 'vendor', 'Google Inc.');
-        define(navProto, 'maxTouchPoints', 0);
-        define(navProto, 'webdriver', undefined);
-        define(navProto, 'hardwareConcurrency', 8);
-        define(navProto, 'deviceMemory', 8);
-      } catch (_) {}
-
-      try {
-        var uaData = {
-          brands: [
-            { brand: 'Chromium', version: '154' },
-            { brand: 'Google Chrome', version: '154' },
-            { brand: 'Not_A Brand', version: '99' }
-          ],
-          mobile: false,
-          platform: 'macOS',
-          getHighEntropyValues: function(hints) {
-            var values = {
-              architecture: 'arm',
-              bitness: '64',
-              brands: this.brands,
-              fullVersionList: [
-                { brand: 'Chromium', version: '154.0.0.0' },
-                { brand: 'Google Chrome', version: '154.0.0.0' },
-                { brand: 'Not_A Brand', version: '99.0.0.0' }
-              ],
-              mobile: false,
-              model: '',
-              platform: 'macOS',
-              platformVersion: '15.0.0',
-              uaFullVersion: '154.0.0.0',
-              wow64: false
-            };
-            return Promise.resolve(values);
-          },
-          toJSON: function() {
-            return {
-              brands: this.brands,
-              mobile: false,
-              platform: 'macOS'
-            };
+      // Keep DOM-facing desktop metrics coherent with the configured canvas.
+      // These are JavaScript getters, not a claim of native WebKit equivalence.
+      (function () {
+        var width = 1280, height = 900;
+        function getter(target, name, value) {
+          if (!target) return false;
+          try {
+            Object.defineProperty(target, name, {
+              configurable: true, enumerable: true,
+              get: function () { return value; }
+            });
+            return target[name] === value;
+          } catch (_) { return false; }
+        }
+        var metrics = {width: width, height: height,
+                       availWidth: width, availHeight: height};
+        var scr = window.screen;
+        Object.keys(metrics).forEach(function (name) {
+          if (!getter(scr, name, metrics[name])) {
+            getter(Object.getPrototypeOf(scr), name, metrics[name]);
           }
-        };
-        try {
-          Object.defineProperty(navigator, 'userAgentData', {
-            configurable: true,
-            get: function() { return uaData; }
-          });
-        } catch (_) {}
-        try {
-          Object.defineProperty(Object.getPrototypeOf(navigator), 'userAgentData', {
-            configurable: true,
-            get: function() { return uaData; }
-          });
-        } catch (_) {}
-      } catch (_) {}
+        });
+        getter(window, 'outerWidth', width);
+        getter(window, 'outerHeight', height);
 
-      try {
-        if (!window.chrome) {
-          Object.defineProperty(window, 'chrome', {
-            configurable: true,
-            value: {
-              app: {},
-              runtime: {},
-              loadTimes: function() { return {}; },
-              csi: function() { return {}; }
-            }
-          });
+        // Mac has no native touchscreen. Remove exposed constructor bindings
+        // where WebKit permits it, without blocking actual input events.
+        function removeConfigurable(target, name) {
+          try {
+            var d = target && Object.getOwnPropertyDescriptor(target, name);
+            if (d && d.configurable) delete target[name];
+          } catch (_) {}
         }
-      } catch (_) {}
+        ['Touch', 'TouchEvent', 'TouchList'].forEach(function (name) {
+          removeConfigurable(window, name);
+          removeConfigurable(Object.getPrototypeOf(window), name);
+        });
+        removeConfigurable(window, 'ontouchstart');
+        removeConfigurable(Object.getPrototypeOf(window), 'ontouchstart');
+      })();
 
-      try {
-        var screenProto = Object.getPrototypeOf(window.screen);
-        define(window.screen, 'width', 1440);
-        define(window.screen, 'height', 900);
-        define(window.screen, 'availWidth', 1440);
-        define(window.screen, 'availHeight', 875);
-        define(window.screen, 'colorDepth', 24);
-        define(window.screen, 'pixelDepth', 24);
-        define(screenProto, 'width', 1440);
-        define(screenProto, 'height', 900);
-        define(screenProto, 'availWidth', 1440);
-        define(screenProto, 'availHeight', 875);
-        define(screenProto, 'colorDepth', 24);
-        define(screenProto, 'pixelDepth', 24);
-      } catch (_) {}
-
-      try {
-        define(window, 'outerWidth', 1440);
-        define(window, 'outerHeight', 900);
-        define(window, 'screenX', 0);
-        define(window, 'screenY', 0);
-      } catch (_) {}
-
-      try {
-        var nativeMatchMedia = window.matchMedia ? window.matchMedia.bind(window) : null;
-        if (nativeMatchMedia) {
-          window.matchMedia = function(query) {
-            var q = String(query || '').toLowerCase();
-            if (q.indexOf('pointer: coarse') >= 0 ||
-                q.indexOf('any-pointer: coarse') >= 0 ||
-                q.indexOf('hover: none') >= 0 ||
-                q.indexOf('any-hover: none') >= 0) {
-              return {
-                matches: false,
-                media: query,
-                onchange: null,
-                addListener: function(){},
-                removeListener: function(){},
-                addEventListener: function(){},
-                removeEventListener: function(){},
-                dispatchEvent: function(){ return false; }
-              };
-            }
-            if (q.indexOf('pointer: fine') >= 0 ||
-                q.indexOf('any-pointer: fine') >= 0 ||
-                q.indexOf('hover: hover') >= 0 ||
-                q.indexOf('any-hover: hover') >= 0) {
-              return {
-                matches: true,
-                media: query,
-                onchange: null,
-                addListener: function(){},
-                removeListener: function(){},
-                addEventListener: function(){},
-                removeEventListener: function(){},
-                dispatchEvent: function(){ return false; }
-              };
-            }
-            return nativeMatchMedia(query);
-          };
-        }
-      } catch (_) {}
-
-      function forceDesktopViewport() {
-        try {
-          var head = document.head || document.getElementsByTagName('head')[0];
+      // R6/R7 proved the login requires a desktop layout on this iPhone.
+      // Bootstrap once without resetting Snapchat's own DOM throughout load.
+      if (window.top === window) {
+        var desktopWidth = 'width=1280';
+        var observer = null;
+        function setDesktopViewport() {
+          var head = document.head;
           if (!head) return false;
-
-          var viewport = document.querySelector('meta[name="viewport"]');
-          if (!viewport) {
-            viewport = document.createElement('meta');
-            viewport.setAttribute('name', 'viewport');
-            head.appendChild(viewport);
+          var meta = head.querySelector('meta[name="viewport"]');
+          if (!meta) {
+            meta = document.createElement('meta');
+            meta.setAttribute('name', 'viewport');
+            head.insertBefore(meta, head.firstChild);
           }
-          viewport.setAttribute(
-            'content',
-            'width=1280, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover'
-          );
-          if (document.documentElement) {
-            document.documentElement.setAttribute('data-legacyrelay-desktop', '1');
+          if (meta.getAttribute('content') !== desktopWidth) {
+            meta.setAttribute('content', desktopWidth);
           }
+          if (observer) { observer.disconnect(); observer = null; }
           return true;
-        } catch (_) {
-          return false;
         }
+        if (!setDesktopViewport() && typeof MutationObserver !== 'undefined') {
+          observer = new MutationObserver(function () { setDesktopViewport(); });
+          observer.observe(document.documentElement || document, { childList: true, subtree: true });
+        }
+        document.addEventListener('DOMContentLoaded', function () {
+          setDesktopViewport();
+          if (observer) { observer.disconnect(); observer = null; }
+        }, { once: true });
       }
-
-      try {
-        if (!forceDesktopViewport()) {
-          var tries = 0;
-          var timer = setInterval(function() {
-            tries += 1;
-            if (forceDesktopViewport() || tries > 100) {
-              clearInterval(timer);
-            }
-          }, 10);
-        }
-      } catch (_) {}
     })();
     """#
+
 
 }
 

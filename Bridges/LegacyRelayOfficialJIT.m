@@ -6,6 +6,9 @@
 #import <stdio.h>
 #import <string.h>
 
+// Written by the Swift side: app states only, never page data.
+extern void LegacyRelayGeckoLogWrite(const char *event);
+
 static int32_t LRCurrentTabPID = 0;
 
 static dispatch_queue_t LRJITQueue(void) {
@@ -157,12 +160,18 @@ static void LRTryOfficialReynardJIT(void) {
         LRJITQueue(),
         ^{
             NSError *error = nil;
+            CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
 
             BOOL ok =
                 [[JITEnabler shared]
                     enableJITForPID:pid
                     hasTXMSupport:LRHasTXMSupport()
                     error:&error];
+
+            LegacyRelayGeckoLogWrite([NSString stringWithFormat:
+                @"jit pid=%d ok=%d ms=%.0f error=%ld %@",
+                pid, ok, (CFAbsoluteTimeGetCurrent() - started) * 1000.0,
+                (long)error.code, error.localizedDescription ?: @"-"].UTF8String);
 
             if (pid != LRCurrentTabPID) {
                 return;

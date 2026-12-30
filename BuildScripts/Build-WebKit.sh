@@ -43,6 +43,7 @@ info['CFBundleIdentifier']='com.zirka.legacyrelay'
 info['CFBundleName']='LegacyRelay'
 info['CFBundleDisplayName']='LegacyRelay'
 info.pop('TSRootBinaries',None)
+info.pop('UIBackgroundModes',None)  # Only Gecko needs to stay alive.
 with open(sys.argv[2],'wb') as f: plistlib.dump(info,f,fmt=plistlib.FMT_XML,sort_keys=False)
 PY
 /usr/bin/codesign --force --sign - --timestamp=none "$APP"

@@ -67,7 +67,7 @@ enum LegacyRelayProtectedSession {
 
     private static func kind(for provider: RelayProvider) -> Int32 {
         if provider.identifier == "instagram" { return 1 }
-        if provider.identifier == "snapchat" { return 2 }
+        if LegacyRelaySnapEELStorage.applies(to: provider) { return 2 }
         return 3
     }
 
@@ -128,7 +128,7 @@ enum LegacyRelayProtectedSession {
             if let p = metadata { mgSessionRelease(UnsafeMutableRawPointer(p), metadataLength) }
         }
         guard rc == 0, let contents = content, let extras = metadata,
-              type == kind(for: provider) else {
+              (type == kind(for: provider) || (LegacyRelaySnapEELStorage.applies(to: provider) && type == 3)) else {
             throw error("Credentials are incorrect or the session file is invalid.")
         }
         let info = Data(bytes: extras, count: metadataLength)
@@ -310,5 +310,91 @@ enum LegacyRelayProtectedSession {
         let alert = UIAlertController(title: "Session Error", message: description, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         presenter.present(alert, animated: true)
+    }
+}
+
+// Minimal, engine-neutral Snapchat EEL storage contract. Records are never
+// written to diagnostic logs; the existing .mgsession V2 seal protects them.
+enum LegacyRelaySnapEELStorage {
+    static func applies(to provider: RelayProvider) -> Bool {
+        let host = provider.loginURL.host?.lowercased()
+        return provider.identifier == "snapchat" ||
+            host == "web.snapchat.com" || host == "www.snapchat.com"
+    }
+
+    static func validate(_ records: [String: String]) throws -> [String: String] {
+        guard records.count <= 64 else { throw failure() }
+        var total = 0
+        for (key, value) in records {
+            let parts = key.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 3, parts[0] == "uds",
+                  parts[1] == "e2eeIdentityKey" || parts[1] == "e2eeTempKey" || parts[1] == "e2eeIwekKey",
+                  parts[2] == "shared" || (parts[2].count > 0 && parts[2].count <= 15 &&
+                    parts[2].allSatisfy({ $0 >= "0" && $0 <= "9" })),
+                  key.utf8.count <= 128, value.utf8.count <= 262144 else {
+                throw failure()
+            }
+            total += value.utf8.count
+            guard total <= 1024 * 1024 else { throw failure() }
+        }
+        return records
+    }
+
+    private static func failure() -> NSError {
+        return NSError(domain: "LegacyRelay.SnapEEL", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "The Snapchat session contains invalid data."])
+    }
+
+    static let readScript = """
+    (function(){
+      if(location.origin!=="https://web.snapchat.com" && location.origin!=="https://www.snapchat.com") return JSON.stringify({ok:false});
+      var out={}, specs=[
+        ["e2eeIdentityKey",localStorage],
+        ["e2eeTempKey",sessionStorage],
+        ["e2eeIwekKey",sessionStorage]
+      ];
+      try {
+        specs.forEach(function(pair){
+          var store=pair[1],prefix="uds."+pair[0]+".";
+          for(var i=0;i<store.length;i++){
+            var key=store.key(i);
+            if(typeof key!=="string"||key.slice(0,prefix.length)!==prefix)continue;
+            var suffix=key.slice(prefix.length);
+            if(suffix!=="shared"&&!/^[0-9]{1,15}$/.test(suffix))continue;
+            var value=store.getItem(key);
+            if(typeof value==="string")out[key]=value;
+          }
+        });
+        return JSON.stringify({ok:true, eelStorage:out});
+      } catch(e){ return JSON.stringify({ok:false}); }
+    })();
+    """
+
+    // JSON text is returned reliably by every WKWebView variant; objects are not.
+    static func decodeReadResult(_ value: Any?) throws -> [String: String] {
+        guard let raw = value as? String, let data = raw.data(using: .utf8),
+              let decoded = try? JSONSerialization.jsonObject(with: data, options: []),
+              let result = decoded as? [String: Any],
+              result["ok"] as? Bool == true,
+              let storage = result["eelStorage"] as? [String: String] else {
+            throw failure()
+        }
+        return try validate(storage)
+    }
+
+    static func installScript(_ records: [String: String]) throws -> String {
+        let checked = try validate(records)
+        let json = try JSONSerialization.data(withJSONObject: checked, options: [.sortedKeys])
+        guard let literal = String(data: json, encoding: .utf8) else { throw failure() }
+        return """
+        (function(){
+          if(location.origin!=="https://web.snapchat.com" && location.origin!=="https://www.snapchat.com")return;
+          var records=\(literal);
+          Object.keys(records).forEach(function(k){
+            var parts=k.split("."), store=parts[1]==="e2eeIdentityKey"?localStorage:sessionStorage;
+            try {if(store.getItem(k)===null)store.setItem(k,records[k]);}catch(e){}
+          });
+        })();
+        """
     }
 }

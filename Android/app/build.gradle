@@ -2,7 +2,7 @@ plugins { id 'com.android.application' }
 android {
     namespace 'com.zirka.legacyrelay'
     compileSdk 35
-    defaultConfig { applicationId 'com.zirka.legacyrelay'; minSdk 26; targetSdk 34; versionCode 1; versionName '0.1' }
+    defaultConfig { applicationId 'com.zirka.legacyrelay'; minSdk 26; targetSdk 34; versionCode 4; versionName '0.4' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     packaging { resources { excludes += ['META-INF/versions/**','META-INF/INDEX.LIST','META-INF/*.SF','META-INF/*.DSA','META-INF/*.RSA'] } }
 }

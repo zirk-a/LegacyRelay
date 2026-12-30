@@ -1,12 +1,14 @@
 # LegacyRelay
 
-LegacyRelay is an iOS browser with WebKit and Gecko support. It provides browser-session export and import for compatible applications and devices.
+LegacyRelay is an iOS browser with WebKit and Gecko support. It provides browser-session export and import for compatible applications and devices. A WebView-based Android version is in [Android/](Android/README.md).
 
 ## Session archives
 
 LegacyRelay exports encrypted '.mgsession' files. Each archive uses a file-specific username and password, independent of the website account credentials. Argon2id derives the encryption key, and XChaCha20-Poly1305 authenticates and encrypts the session payload through libsodium 1.0.20. A new random salt and nonce are used for each export.
 
-Supported session transfers preserve portable cookies and their supported attributes. Import/export between Gecko and WebKit has been tested in both directions, including across different devices and application variants, with session persistence after restart. Portable cookie archives do not include full Gecko profiles, IndexedDB databases or service-worker storage. Websites may invalidate transferred sessions or require additional authentication.
+Each archive contains the site's cookies and, where a supported application needs them, site-specific browser storage records.
+
+Some sites may ask you to log in again, and websites can revoke transferred sessions.
 
 ## Build requirements
 
@@ -17,7 +19,7 @@ Supported session transfers preserve portable cookies and their supported attrib
 - A GeckoView development SDK with `DevelopedGeckoView.framework/Headers` and `DevelopedGeckoView.framework/Modules`
 - Compatible Reynard/Gecko runtime dependencies
 
-The GeckoView development SDK can be provided using `LEGACYRELAY_GECKO_SDK` or placed in `BuildSupport/GeckoSDK/`. Runtime binaries are separate from the development interface. The build scripts can reuse local compatible Gecko binaries and retrieve public upstream runtime components; a clean checkout may require additional compatible runtime files and headers. Gecko itself is not rebuilt by these scripts.
+The GeckoView development SDK can be provided using `LEGACYRELAY_GECKO_SDK` or placed in `BuildSupport/GeckoSDK/`. The build scripts reuse compatible local Gecko binaries or download the public upstream runtime components. You may need to add missing runtime files and headers yourself.
 
 ## Build
 
@@ -42,7 +44,23 @@ Build outputs are written to `BuildProducts/`.
 | TrollStore | `LegacyRelay-TrollStore.tipa` | Gecko and WebKit |
 | WebKit-only | `LegacyRelay-WebKit.ipa` | WebKit |
 
-All variants use the bundle identifier `com.zirka.legacyrelay`. Installing a variant with the same identifier replaces the previous variant rather than creating a separate app.
+All variants use the bundle identifier `com.zirka.legacyrelay`. Installing one replaces the other.
+
+### Gecko in the background
+
+When you leave the app while a Gecko page is open, for example to confirm a login in another app, LegacyRelay plays silent audio for up to five minutes so that iOS does not suspend the page. If iOS still closes the page process, the page is reopened automatically.
+
+If something goes wrong, `LegacyRelay-Gecko.log` in the app's Documents folder can help with troubleshooting. It records app events, the device model and the iOS version, never addresses or session data.
+
+### WebKit User-Agent
+
+Each WebKit bookmark can use the native identity, Safari macOS 26 (Desktop) or a custom User-Agent. Snapchat uses Safari macOS 26 (Desktop) by default. In Gecko, use the included User-Agent Switcher.
+
+### WebKit App-Bound domains
+
+Snapchat Web needs Service Workers, which WebKit only allows for domains listed under `WKAppBoundDomains` in `Info.plist`. The official WebKit-only release lists `snapchat.com` and `instagram.com`. If you build it yourself, add them to `Info.plist` before signing.
+
+With App-Bound domains enabled, custom WebKit bookmarks can be browsed but do not support session export or Send to Device. The Gecko versions are not affected.
 
 ## Source structure
 

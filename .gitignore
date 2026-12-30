@@ -55,3 +55,9 @@ BuildSupport/*-Backup-*
 *Session*.zip
 
 /BuildSupport/Crypto/
+
+# Local build backups and diagnostic artifacts
+BuildBackups/
+*-build.txt
+*-audit.txt
+*-report.txt
