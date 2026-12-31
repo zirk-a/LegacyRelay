@@ -223,6 +223,9 @@
         
         if (self.sharedProvider && !self.didEnsureDDIMounted) {
             if (!ensureDDIMounted(self.sharedProvider, &providerError)) {
+                // Never retry on a connection that has just failed.
+                abandonDeviceProvider(self.sharedProvider);
+                self.sharedProvider = NULL;
                 provider = NULL;
                 return;
             }

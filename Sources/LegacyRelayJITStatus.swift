@@ -32,6 +32,10 @@ enum LegacyRelayJITStatus {
         ) ?? ""
     }
 
+    static var failureReason: String {
+        return detail.isEmpty ? "JIT could not be activated." : detail
+    }
+
     static var statusText: String {
         switch state {
         case "waiting":

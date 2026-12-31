@@ -25,6 +25,9 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
     private var videoLayer: AVCaptureVideoPreviewLayer?
     private var browser: NetServiceBrowser?
     private var services = [NetService]()
+    private var waitingCodes = [String]()
+    private var triedCodes = Set<String>()
+    private var searchHint: Timer?
     private var poll: Timer?
     private var selectedFile: URL?
     private var didBeginTransfer = false
@@ -104,7 +107,7 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
             retryButton.centerXAnchor.constraint(equalTo: g.centerXAnchor)
         ])
         heading.text = "Ready to send"
-        descriptionLabel.text = "Open Magnistra IMPORT and select the same pairing method."
+        descriptionLabel.text = "On the older iPhone open OldSnap (Log In) or Magnistra (Import) and choose the same option."
     }
 
     override func viewDidLayoutSubviews() {
@@ -137,6 +140,9 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
         lastState = 0
         didRequestApproval = false
         verifyButton.isHidden = true
+        retryButton.isHidden = false
+        waitingCodes.removeAll()
+        triedCodes.removeAll()
         switch method {
         case .wifi: startDiscovery()
         case .qr: startScanner()
@@ -146,13 +152,30 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
     private func startDiscovery() {
         scanner?.stopRunning()
         preview.isHidden = true
-        heading.text = "Looking for Magnistra…"
+        heading.text = "Looking for the older iPhone…"
         descriptionLabel.text = "Keep the Wi-Fi receiver open on the older iPhone. Both devices must be on the same network."
         services.removeAll()
         let b = NetServiceBrowser()
         b.delegate = self
         browser = b
         b.searchForServices(ofType: "_mgtransfer._tcp.", inDomain: "local.")
+        searchHint?.invalidate()
+        searchHint = Timer.scheduledTimer(timeInterval: 12, target: self,
+                                          selector: #selector(nothingFoundYet), userInfo: nil, repeats: false)
+    }
+
+    private static let permissionHint = "Open Settings > Privacy & Security > Local Network and check that LegacyRelay is on."
+
+    @objc private func nothingFoundYet() {
+        guard browser != nil, poll == nil, !completed else { return }
+        descriptionLabel.text = "Still searching. Use the same network on both devices and keep the receiver open. On a Personal Hotspot, try turning it off and on. "
+            + Self.permissionHint
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        _ = browser
+        let code = errorDict[NetService.errorCode]?.intValue ?? 0
+        setError("This iPhone could not search the Wi-Fi (error \(code)). " + Self.permissionHint)
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
@@ -163,15 +186,31 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
     }
 
     func netServiceDidResolveAddress(_ sender: NetService) {
-        guard selectedFile != nil,
-              let txt = sender.txtRecordData(),
-              let qrData = NetService.dictionary(fromTXTRecord: txt)["qr"],
-              let qrText = String(data: qrData, encoding: .utf8) else { return }
-        connect(qrText)
+        sender.startMonitoring() // the pairing record can arrive, or change, after the address
+        if let txt = sender.txtRecordData() { use(record: txt) }
+    }
+
+    func netService(_ sender: NetService, didUpdateTXTRecord data: Data) {
+        _ = sender
+        use(record: data)
+    }
+
+    private func use(record: Data) {
+        guard browser != nil, selectedFile != nil, !completed,
+              let qrData = NetService.dictionary(fromTXTRecord: record)["qr"],
+              let qrText = String(data: qrData, encoding: .utf8),
+              qrText.hasPrefix("mgx1|"), !triedCodes.contains(qrText) else { return }
+        if poll == nil { connect(qrText) } else if !waitingCodes.contains(qrText) { waitingCodes.append(qrText) }
     }
 
     func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
-        _ = sender; _ = errorDict
+        _ = errorDict
+        guard browser != nil, poll == nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak sender] in
+            guard let self = self, let sender = sender, self.browser != nil, self.poll == nil,
+                  self.services.contains(sender) else { return }
+            sender.resolve(withTimeout: 5)
+        }
     }
 
     private func startScanner() {
@@ -206,7 +245,7 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
             self.videoLayer = layer
             self.scanner = capture
             capture.startRunning()
-            self.heading.text = "Scan Magnistra's QR"
+            self.heading.text = "Scan the QR on the older iPhone"
         }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: setup()
@@ -234,8 +273,11 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
         videoLayer?.removeFromSuperlayer()
         videoLayer = nil
         preview.isHidden = true
-        browser?.stop()
-        browser = nil
+        if method == .qr {
+            browser?.stop()
+            browser = nil
+        }
+        triedCodes.insert(qr)
         let result = qr.withCString { code in
             file.path.withCString { path in mgxSenderStart(code, path) }
         }
@@ -244,7 +286,7 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
             return
         }
         heading.text = "Connecting securely…"
-        descriptionLabel.text = "Wait for the six-digit code on both devices."
+        descriptionLabel.text = "Wait for the six-digit code on both devices. If iOS asks for Local Network access, tap Allow."
         lastState = 1
         poll = Timer.scheduledTimer(timeInterval: 0.15, target: self,
                                     selector: #selector(checkTransfer), userInfo: nil, repeats: true)
@@ -256,11 +298,13 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
         lastState = state
         switch state {
         case 2:
+            searchHint?.invalidate()
+            browser?.stop(); browser = nil
             heading.text = String(format: "%06d", mgxSenderSAS())
-            descriptionLabel.text = "Compare this code with Magnistra. Confirm on both devices only if the six digits match."
+            descriptionLabel.text = "Compare this code with the older iPhone. Confirm on both devices only if the six digits match."
             verifyButton.isHidden = false
         case 3:
-            heading.text = "Waiting for Magnistra…"
+            heading.text = "Waiting for the older iPhone…"
             descriptionLabel.text = "Approve the matching code on the older iPhone."
             verifyButton.isHidden = true
         case 4:
@@ -268,15 +312,22 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
             descriptionLabel.text = "Keep both apps open until the transfer completes."
         case 5:
             heading.text = "Transfer complete"
-            descriptionLabel.text = "File saved in Magnistra Documents."
+            descriptionLabel.text = "The session is on the older iPhone."
             verifyButton.isHidden = true
             completed = true
             retryButton.isHidden = true
             poll?.invalidate(); poll = nil
             mgxSenderStop()
         case -1:
-            var bytes = [CChar](repeating: 0, count: 160)
+            var bytes = [CChar](repeating: 0, count: 320)
             mgxSenderMessage(&bytes, bytes.count)
+            // An old announcement can outlive its receiver: try the next one before giving up.
+            if browser != nil, let next = waitingCodes.popLast() {
+                poll?.invalidate(); poll = nil
+                mgxSenderStop()
+                connect(next)
+                return
+            }
             setError(String(cString: bytes))
         default: break
         }
@@ -295,10 +346,13 @@ final class LegacyRelayMGXTransferViewController: UIViewController,
         preview.isHidden = true
         verifyButton.isHidden = true
         poll?.invalidate(); poll = nil
+        searchHint?.invalidate()
+        browser?.stop(); browser = nil
         mgxSenderStop()
     }
 
     private func shutDown() {
+        searchHint?.invalidate(); searchHint = nil
         poll?.invalidate(); poll = nil
         browser?.stop(); browser = nil
         for service in services { service.stop() }

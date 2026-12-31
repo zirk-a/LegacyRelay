@@ -51,5 +51,6 @@ void resetJITEndpointMonitor(void);
 
 void freeDebugSession(DebugSession *session);
 void freeDeviceProvider(DeviceProvider *_Nullable provider);
+void abandonDeviceProvider(DeviceProvider *_Nullable provider);
 
 NS_ASSUME_NONNULL_END

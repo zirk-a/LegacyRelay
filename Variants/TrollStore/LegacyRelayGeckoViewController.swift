@@ -1127,10 +1127,8 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
         LegacyRelayGeckoLog.write("clear started")
         recreateContentSession(loadingProvider: false)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
-            self?.finishClearing(generation, notice:
-                "Clearing is taking too long. Close and reopen LegacyRelay, then try again.",
-                event: "clear timed out")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.finishClearingAtLaunch(generation, event: "clear timed out")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             Task { @MainActor [weak self] in
@@ -1142,11 +1140,32 @@ final class LegacyRelayGeckoViewController: UIViewController, UIDocumentPickerDe
                         flags: GeckoStorageClearFlags.domStorages)
                     self?.finishClearing(generation, notice: "Session cleared.", event: "clear done")
                 } catch {
-                    self?.finishClearing(generation,
-                        notice: "Couldn't clear the session. Please try again.",
-                        event: "clear failed")
+                    self?.finishClearingAtLaunch(generation, event: "clear failed")
                 }
             }
+        }
+    }
+
+    // Gecko did not finish: LegacyRelay removes the data itself at the next
+    // launch, when no page or database is open.
+    private func finishClearingAtLaunch(_ generation: Int, event: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.clearGeneration == generation else { return }
+            self.clearGeneration += 1
+            LegacyRelayGeckoLog.write(event)
+            LegacyRelayGeckoProfile.setClearAtLaunch(true)
+            self.updateStartup("Close LegacyRelay to finish")
+            let alert = UIAlertController(
+                title: "One Last Step",
+                message: "LegacyRelay needs to close to finish clearing. Open it again and the session will be gone.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Close LegacyRelay", style: .default) { _ in
+                LegacyRelayGeckoLog.write("closing to clear")
+                _exit(0)
+            })
+            var top: UIViewController = self
+            while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+            top.present(alert, animated: true)
         }
     }
 

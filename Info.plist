@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4</string>
+	<string>0.4.1</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>8</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -53,7 +53,7 @@
 	<key>UIRequiresFullScreen</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>LegacyRelay uses the camera only when a website you open requests it. Scan the pairing QR code displayed by Magnistra.</string>
+	<string>LegacyRelay uses the camera only when a website you open requests it. It is also used to scan the pairing QR code on your older iPhone.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>LegacyRelay uses the microphone only when a website you open requests it.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -86,6 +86,6 @@
 		<string>_mgtransfer._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Find Magnistra on the local Wi-Fi to transfer an encrypted .mgsession file.</string>
+	<string>Find your older iPhone on the local Wi-Fi to send it an encrypted session file.</string>
 </dict>
 </plist>

@@ -1,4 +1,4 @@
-/* MGX1 sender for LegacyRelay -> Magnistra (iOS 5+ receiver).
+/* MGX1 sender for LegacyRelay -> an iOS 5+ receiver (Magnistra, OldSnap).
  * No access to the device's session database; sends only user-selected files.
  * One connection, cryptographic user confirmation on both endpoints, no automatic login.
  */
@@ -12,7 +12,8 @@
 #include <time.h>
 #include <pthread.h>
 #include <sys/socket.h>
-#include <sys/select.h>
+#include <poll.h>
+#include <net/if.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -41,7 +42,7 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_t thread;
 static int active=0, started=0, state=0, decision=0, sock=-1, cancel=0;
 static uint32_t sas=0;
-static char error_text[160], selected_path[1024], target_ip[INET_ADDRSTRLEN];
+static char error_text[320], selected_path[1024], target_ip[INET_ADDRSTRLEN];
 static uint8_t target_key[32];static uint16_t target_port;
 static uint32_t frombe(const uint8_t *b){return ((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|((uint32_t)b[2]<<8)|b[3];}
 static void tobe(uint8_t *b,uint32_t n){b[0]=n>>24;b[1]=n>>16;b[2]=n>>8;b[3]=n;}
@@ -62,17 +63,47 @@ static int dec(int fd,const uint8_t key[32],const char *name,uint32_t seq,uint8_
  int res=crypto_aead_xchacha20poly1305_ietf_decrypt(plain,&plen,NULL,cipher,n,ad,k+4,nonce,key);
  sodium_memzero(cipher,sizeof cipher);if(res||plen>max)return -1;*len=(size_t)plen;return 0;
 }
-static int connection(const char *ip,uint16_t port){
- int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;
- int fl=fcntl(fd,F_GETFL,0);if(fl<0||fcntl(fd,F_SETFL,fl|O_NONBLOCK)<0){close(fd);return -1;}
- struct sockaddr_in peer;memset(&peer,0,sizeof peer);peer.sin_family=AF_INET;peer.sin_port=htons(port);
- if(inet_pton(AF_INET,ip,&peer.sin_addr)!=1){close(fd);return -1;}
- if(connect(fd,(struct sockaddr*)&peer,sizeof peer)<0&&errno!=EINPROGRESS){close(fd);return -1;}
- fd_set w;FD_ZERO(&w);FD_SET(fd,&w);struct timeval t={7,0};if(select(fd+1,NULL,&w,NULL,&t)<=0){close(fd);return -1;}
- int err=0;socklen_t n=sizeof err;if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&n)<0||err){close(fd);return -1;}
- if(fcntl(fd,F_SETFL,fl)<0){close(fd);return -1;}
+/* One attempt. Returns the socket, or -1 with the reason in *why. Never blocks for long: stop must stay quick. */
+static int dial(const struct sockaddr *peer,socklen_t size,int wifi_only,int quarters,int *why){
+ int fd=socket(peer->sa_family,SOCK_STREAM,0);if(fd<0){*why=errno;return -1;}
+ int fl=fcntl(fd,F_GETFL,0);
+ if(fl<0||fcntl(fd,F_SETFL,fl|O_NONBLOCK)<0){*why=errno;close(fd);return -1;}
+#ifdef IP_BOUND_IF
+ if(wifi_only&&peer->sa_family==AF_INET){unsigned en0=if_nametoindex("en0");if(en0)setsockopt(fd,IPPROTO_IP,IP_BOUND_IF,&en0,sizeof en0);} /* past a VPN */
+#else
+ (void)wifi_only;
+#endif
+ if(connect(fd,peer,size)<0&&errno!=EINPROGRESS){*why=errno;close(fd);return -1;}
+ int ready=0;for(int i=0;i<quarters&&!ready&&!aborting();i++){struct pollfd w={fd,POLLOUT,0};ready=poll(&w,1,250)>0;}
+ int err=0;socklen_t n=sizeof err;
+ if(!ready)err=ETIMEDOUT;else if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&n)<0)err=errno;
+ if(!err&&fcntl(fd,F_SETFL,fl)<0)err=errno;
+ if(err){*why=err;close(fd);return -1;}
  struct timeval tv={1,0};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv);setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
+#ifdef SO_NOSIGPIPE
+ int quiet=1;setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&quiet,sizeof quiet);
+#endif
  return fd;
+}
+/* iOS refuses the first attempts while its Local Network question is on screen: keep trying for a while. */
+static int connection(const char *ip,uint16_t port,int *why){
+ struct sockaddr_in peer;memset(&peer,0,sizeof peer);peer.sin_family=AF_INET;peer.sin_port=htons(port);
+ if(inet_pton(AF_INET,ip,&peer.sin_addr)!=1){*why=EINVAL;return -1;}
+ time_t end=time(NULL)+22;*why=ETIMEDOUT;
+ for(int turn=0;!aborting()&&time(NULL)<end;turn++){
+  int fd=dial((struct sockaddr*)&peer,sizeof peer,turn&1,20,why);if(fd>=0)return fd;
+  if(*why==ECONNREFUSED)return -1; /* the iPhone answered: that code is no longer valid */
+  for(int i=0;i<10&&!aborting();i++)usleep(100000);
+ }
+ return -1;
+}
+static void explain(const char *ip,int why){
+ char m[320];
+ if(why==ECONNREFUSED)snprintf(m,sizeof m,"The older iPhone answered, but this pairing is no longer open. Go back and start again on both devices.");
+ else if(why==EHOSTDOWN)snprintf(m,sizeof m,"The older iPhone does not answer at %s (error %d). On a Personal Hotspot, turn the hotspot off and on, reconnect both devices and try again.",ip,why);
+ else if(why==ETIMEDOUT)snprintf(m,sizeof m,"No answer from %s. Use the same Wi-Fi on both devices, keep the older iPhone's screen on, and try with VPNs off.",ip);
+ else snprintf(m,sizeof m,"This iPhone blocked the connection to %s (error %d). Open Settings > Privacy & Security > Local Network and turn on LegacyRelay, then try again.",ip,why);
+ status(-1,m);
 }
 static int parse(const char *s){
  if(!s||strncmp(s,"mgx1|",5))return -1;
@@ -101,9 +132,9 @@ static int send_file(int fd,const uint8_t ksend[32],const uint8_t krecv[32]){
  if(dec(fd,krecv,"MGX1-RESULT",0,result,sizeof result,&got)||got!=1||result[0]!='K')return -1;
  return 0;
 }
-static void *worker(void *ignored){(void)ignored;uint8_t sk[32],pk[32],shared[32],keys[32],keyr[32],hash[32],mix[80];int fd=-1;
+static void *worker(void *ignored){(void)ignored;uint8_t sk[32],pk[32],shared[32],keys[32],keyr[32],hash[32],mix[80];int fd=-1,why=0;
  if(sodium_init()<0){status(-1,"Cryptography unavailable");goto finished;}
- fd=connection(target_ip,target_port);if(fd<0){status(-1,"Magnistra not reachable on Wi-Fi");goto finished;}
+ fd=connection(target_ip,target_port,&why);if(fd<0){explain(target_ip,why);goto finished;}
  pthread_mutex_lock(&lock);sock=fd;pthread_mutex_unlock(&lock);
  randombytes_buf(sk,32);if(crypto_scalarmult_curve25519_base(pk,sk)||crypto_scalarmult_curve25519(shared,sk,target_key)){
   status(-1,"Invalid receiver key");goto finished;
@@ -122,9 +153,9 @@ static void *worker(void *ignored){(void)ignored;uint8_t sk[32],pk[32],shared[32
  while(!aborting()&&time(NULL)<deadline){pthread_mutex_lock(&lock);go=decision;pthread_mutex_unlock(&lock);if(go)break;usleep(100000);}
  if(go!=1){status(-1,"Pairing not confirmed on LegacyRelay");goto finished;}
  status(3,NULL);uint8_t allow[8];size_t got=0;
- if(dec(fd,keyr,"MGX1-ALLOW",0,allow,sizeof allow,&got)||got!=1||allow[0]!='A'){status(-1,"Magnistra did not approve this transfer");goto finished;}
- if(send_file(fd,keys,keyr)){status(-1,"Encrypted transfer or file verification failed");goto finished;}
- status(5,"File saved in Magnistra Documents");
+ if(dec(fd,keyr,"MGX1-ALLOW",0,allow,sizeof allow,&got)||got!=1||allow[0]!='A'){status(-1,"The older iPhone did not accept the code");goto finished;}
+ if(send_file(fd,keys,keyr)){status(-1,"The older iPhone did not confirm the file. Check the message on its screen.");goto finished;}
+ status(5,"Session received");
  finished:
  sodium_memzero(sk,32);sodium_memzero(shared,32);sodium_memzero(keys,32);sodium_memzero(keyr,32);
  if(fd>=0){shutdown(fd,SHUT_RDWR);close(fd);}

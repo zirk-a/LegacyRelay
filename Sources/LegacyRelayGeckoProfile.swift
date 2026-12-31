@@ -38,16 +38,74 @@ enum LegacyRelayGeckoProfile {
             == safeIdentifier(providerIdentifier)
     }
 
-    static func requestClear(providerIdentifier: String) {
-        let identifier = safeIdentifier(providerIdentifier)
-        UserDefaults.standard.set(
-            identifier,
-            forKey: activeProviderKey
-        )
-        UserDefaults.standard.set(
-            true,
-            forKey: clearPrefix + identifier
-        )
+    // Clear Session, when Gecko does not finish by itself: the same data is
+    // removed at the next launch, before Gecko opens its databases.
+    private static let clearAtLaunchKey = "LegacyRelay.Gecko.ClearSessionAtLaunch"
+
+    static func setClearAtLaunch(_ needed: Bool) {
+        if needed {
+            UserDefaults.standard.set(true, forKey: clearAtLaunchKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: clearAtLaunchKey)
+        }
+        UserDefaults.standard.synchronize()
+    }
+
+    // Cookies and website storage only. Extensions keep their own storage
+    // (moz-extension+++...), so User-Agent Switcher keeps its settings.
+    static func removeSessionData(in profile: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: profile.path) else { return true }
+        let databases = ["cookies.sqlite", "webappsstore.sqlite"]
+        let files = Set(databases.flatMap { [$0, $0 + "-wal", $0 + "-shm", $0 + "-journal"] }
+            + ["sessionstore.jsonlz4", "serviceworker.txt"])
+        let skipped: Set<String> = ["cache2", "startupCache", "shader-cache", "safebrowsing", "extensions"]
+        var targets = [URL]()
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let walker = fm.enumerator(at: profile, includingPropertiesForKeys: keys, options: [],
+                                         errorHandler: { _, _ in true }) else { return false }
+        for case let item as URL in walker {
+            guard let values = try? item.resourceValues(forKeys: Set(keys)),
+                  values.isSymbolicLink != true else {
+                walker.skipDescendants()
+                continue
+            }
+            let name = item.lastPathComponent
+            if values.isDirectory == true {
+                if name == "sessionstore-backups" {
+                    targets.append(item)
+                    walker.skipDescendants()
+                } else if name == "storage" {
+                    for part in ["default", "temporary"] {
+                        let folder = item.appendingPathComponent(part, isDirectory: true)
+                        let sites = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+                        targets += sites.filter { $0.lastPathComponent.hasPrefix("http") }
+                    }
+                    walker.skipDescendants()
+                } else if skipped.contains(name) {
+                    walker.skipDescendants()
+                }
+            } else if files.contains(name) {
+                targets.append(item)
+            }
+        }
+        var complete = true
+        for item in targets {
+            do { try fm.removeItem(at: item) } catch { complete = false }
+        }
+        return complete
+    }
+
+    private static func clearAtLaunchIfNeeded(profile: URL) {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: clearAtLaunchKey) else { return }
+        let complete = removeSessionData(in: profile)
+        // Never twice: a login made after this launch must stay.
+        setClearAtLaunch(false)
+        defaults.set(complete ? "Session cleared." : "Some session data could not be removed. Try Clear Session again.",
+                     forKey: "LegacyRelay.Gecko.ImportNotice")
+        defaults.synchronize()
+        NSLog("LegacyRelay cleared the Gecko session at launch: %d", complete ? 1 : 0)
     }
 
     static func profileURL(providerIdentifier: String) -> URL? {
@@ -363,6 +421,8 @@ enum LegacyRelayGeckoProfile {
                 "LegacyRelay ignored legacy destructive Gecko clear flag."
             )
         }
+
+        clearAtLaunchIfNeeded(profile: profile)
 
         let pendingKey = pendingImportKey(providerIdentifier: identifier)
         if identifier.lowercased() == "snapchat" {

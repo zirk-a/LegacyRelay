@@ -37,6 +37,7 @@ final class DDIManager: NSObject {
     
     private struct DownloadPlan {
         let rootDirectoryURL: URL
+        let mountMethod: String
         let items: [DownloadItem]
     }
     
@@ -68,6 +69,12 @@ final class DDIManager: NSObject {
             return false
         }
         
+        // The two images share file names: never reuse the one meant for the other method.
+        if plan.mountMethod == "personalized" {
+            let marker = plan.rootDirectoryURL.appendingPathComponent("MountMethod")
+            guard (try? String(contentsOf: marker, encoding: .utf8)) == plan.mountMethod else { return false }
+        }
+        
         return plan.items.allSatisfy { fileManager.fileExists(atPath: $0.destinationURL.path) }
     }
     
@@ -91,6 +98,7 @@ final class DDIManager: NSObject {
             
             do {
                 let plan = try self.makeDownloadPlan()
+                try self.removeDDIRootDirectory()
                 try self.ensureDDIRootDirectoryExists(at: plan.rootDirectoryURL)
                 
                 self.activeDownload = ActiveDownload(
@@ -127,7 +135,13 @@ final class DDIManager: NSObject {
         }
         
         guard active.currentIndex < active.plan.items.count else {
-            finishActiveDownloadLocked(result: .success(()), shouldCleanup: false)
+            do {
+                let marker = active.plan.rootDirectoryURL.appendingPathComponent("MountMethod")
+                try active.plan.mountMethod.write(to: marker, atomically: true, encoding: .utf8)
+                finishActiveDownloadLocked(result: .success(()), shouldCleanup: false)
+            } catch {
+                finishActiveDownloadLocked(result: .failure(error), shouldCleanup: false)
+            }
             return
         }
         
@@ -276,20 +290,39 @@ final class DDIManager: NSObject {
         try fileManager.removeItem(at: rootDirectoryURL)
     }
     
+    // Asked to the kernel: apps built with an older SDK can be told a compatibility version.
+    private var usesCryptexImage: Bool {
+        var text = [CChar](repeating: 0, count: 32)
+        var size = text.count
+        if sysctlbyname("kern.osproductversion", &text, &size, nil, 0) == 0 {
+            let parts = String(cString: text).split(separator: ".").compactMap { Int($0) }
+            if let major = parts.first {
+                return major > 26 || (major == 26 && parts.count > 1 && parts[1] >= 4)
+            }
+        }
+        return ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0))
+    }
+    
     private func makeDownloadPlan() throws -> DownloadPlan {
         let rootDirectoryURL = try ddiRootDirectoryURL()
-        let baseURLString = "https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex"
+        let mountMethod: String
+        let imageDirectory: String
+        var fileNames = ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"]
+        if usesCryptexImage {
+            mountMethod = "cryptex"
+            imageDirectory = "Xcode_iOS_DDI_Cryptex"
+            fileNames += ["Image.dmg.cryptex_info", "Image.dmg.root_hash"]
+        } else {
+            mountMethod = "personalized"
+            imageDirectory = "Xcode_iOS_DDI_Personalized"
+        }
+        
+        let baseURLString = "https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages/\(imageDirectory)"
         guard let baseURL = URL(string: baseURLString) else {
             throw DDIError.invalidRemoteURL
         }
         
-        let fileNames = [
-            "BuildManifest.plist",
-            "Image.dmg",
-            "Image.dmg.trustcache",
-            "Image.dmg.cryptex_info",
-            "Image.dmg.root_hash"
-        ]
         let items = fileNames.map { fileName in
             DownloadItem(
                 remoteURL: baseURL.appendingPathComponent(fileName),
@@ -297,7 +330,7 @@ final class DDIManager: NSObject {
             )
         }
         
-        return DownloadPlan(rootDirectoryURL: rootDirectoryURL, items: items)
+        return DownloadPlan(rootDirectoryURL: rootDirectoryURL, mountMethod: mountMethod, items: items)
     }
     
     private func ddiRootDirectoryURL() throws -> URL {

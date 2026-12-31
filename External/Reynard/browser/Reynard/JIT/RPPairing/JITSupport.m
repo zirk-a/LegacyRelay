@@ -15,10 +15,20 @@
 #include <fcntl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
 
 static const uint16_t rppairingPort = 49152;
+
+// The library's own reason, next to ours.
+static NSError *MakeFFIError(ErrorCode code, IdeviceFfiError *ffiError) {
+    NSError *base = MakeError(code);
+    if (!ffiError || !ffiError->message) return base;
+    NSMutableDictionary *info = [base.userInfo mutableCopy];
+    info[NSLocalizedDescriptionKey] = [NSString stringWithFormat:@"%@ (%s)", base.localizedDescription, ffiError->message];
+    return [NSError errorWithDomain:base.domain code:base.code userInfo:info];
+}
 
 struct DeviceProvider {
     AdapterHandle *adapter;
@@ -231,14 +241,14 @@ BOOL connectDebugSession(DeviceProvider *provider, DebugSession *session, NSStri
     rp_pairing_file_free(rpPairingFile);
     
     if (ffiError) {
-        if (error) *error = MakeError(TunnelCreateFailed);
+        if (error) *error = MakeFFIError(TunnelCreateFailed, ffiError);
         idevice_error_free(ffiError);
         return NO;
     }
     
     ffiError = remote_server_connect_rsd(session->adapter, session->handshake, &session->remoteServer);
     if (ffiError) {
-        if (error) *error = MakeError(RemoteServerConnectFailed);
+        if (error) *error = MakeFFIError(RemoteServerConnectFailed, ffiError);
         idevice_error_free(ffiError);
         freeDebugSession(session);
         return NO;
@@ -246,7 +256,7 @@ BOOL connectDebugSession(DeviceProvider *provider, DebugSession *session, NSStri
     
     ffiError = debug_proxy_connect_rsd(session->adapter, session->handshake, &session->debugProxy);
     if (ffiError) {
-        if (error) *error = MakeError(DebugProxyConnectFailed);
+        if (error) *error = MakeFFIError(DebugProxyConnectFailed, ffiError);
         idevice_error_free(ffiError);
         freeDebugSession(session);
         return NO;
@@ -415,7 +425,7 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     rp_pairing_file_free(rpPairingFile);
     
     if (ffiError) {
-        if (error) *error = MakeError(TunnelCreateFailed);
+        if (error) *error = MakeFFIError(TunnelCreateFailed, ffiError);
         idevice_error_free(ffiError);
         return NULL;
     }
@@ -423,7 +433,7 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     HeartbeatClientHandle *heartbeatClient = NULL;
     ffiError = heartbeat_connect_rsd(adapter, handshake, &heartbeatClient);
     if (ffiError) {
-        if (error) *error = MakeError(HeartbeatConnectFailed);
+        if (error) *error = MakeFFIError(HeartbeatConnectFailed, ffiError);
         idevice_error_free(ffiError);
         rsd_handshake_free(handshake);
         adapter_free(adapter);
@@ -460,6 +470,11 @@ void freeDebugSession(DebugSession *session) {
     if (session->adapter) { adapter_free(session->adapter); session->adapter = NULL; }
 }
 
+// The heartbeat thread may still be inside this provider: stop it, do not free it under its feet.
+void abandonDeviceProvider(DeviceProvider *provider) {
+    if (provider) provider->heartbeatRunning = NO;
+}
+
 void freeDeviceProvider(DeviceProvider *provider) {
     if (!provider) return;
     provider->heartbeatRunning = NO;
@@ -481,23 +496,38 @@ static NSURL *ddiDirectoryURL(NSError **error) {
     return [applicationSupportDirectory URLByAppendingPathComponent:@"DDI" isDirectory:YES];
 }
 
-static BOOL isLegacyDDIMounted(DeviceProvider *provider, BOOL *mountedOut) {
+// iOS 26.4 and later install the image as a cryptex; earlier versions mount the personalized one.
+// Asked to the kernel: apps built with an older SDK can be told a compatibility version.
+static BOOL deviceUsesCryptexDDI(void) {
+    char text[32] = {0};
+    size_t size = sizeof(text) - 1;
+    int major = 0, minor = 0;
+    if (sysctlbyname("kern.osproductversion", text, &size, NULL, 0) == 0 && sscanf(text, "%d.%d", &major, &minor) >= 1) {
+        return major > 26 || (major == 26 && minor >= 4);
+    }
+    NSOperatingSystemVersion version = {26, 4, 0};
+    return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:version];
+}
+
+static BOOL isLegacyDDIMounted(DeviceProvider *provider, BOOL *mountedOut, NSError **error) {
     ImageMounterHandle *mounterClient = NULL;
     plist_t *devices = NULL;
     size_t deviceCount = 0;
     IdeviceFfiError *ffiError = image_mounter_connect_rsd(provider->adapter, provider->handshake, &mounterClient);
     if (ffiError) {
+        if (error) *error = MakeFFIError(ImageMounterConnectFailed, ffiError);
         idevice_error_free(ffiError);
         return NO;
     }
     
     ffiError = image_mounter_copy_devices(mounterClient, &devices, &deviceCount);
     if (ffiError) {
+        if (error) *error = MakeFFIError(DDIMountStateQueryFailed, ffiError);
         idevice_error_free(ffiError);
         image_mounter_free(mounterClient);
         return NO;
     }
-
+    
     if (devices) {
         for (size_t index = 0; index < deviceCount; index++) {
             if (devices[index]) plist_free(devices[index]);
@@ -510,6 +540,72 @@ static BOOL isLegacyDDIMounted(DeviceProvider *provider, BOOL *mountedOut) {
     return YES;
 }
 
+static NSData *ddiFileData(NSURL *ddiDirectory, NSString *fileName, NSError **error) {
+    NSURL *fileURL = [ddiDirectory URLByAppendingPathComponent:fileName isDirectory:NO];
+    NSData *data = [NSData dataWithContentsOfURL:fileURL options:NSDataReadingMappedIfSafe error:NULL];
+    if (!data || data.length == 0) {
+        if (error) *error = MakeError(DDIFileReadFailed);
+        return nil;
+    }
+    return data;
+}
+
+static BOOL mountPersonalizedDDI(DeviceProvider *provider, NSURL *ddiDirectory, NSError **error) {
+    NSData *imageData = ddiFileData(ddiDirectory, @"Image.dmg", error);
+    if (!imageData) return NO;
+    
+    NSData *trustCacheData = ddiFileData(ddiDirectory, @"Image.dmg.trustcache", error);
+    if (!trustCacheData) return NO;
+    
+    NSData *manifestData = ddiFileData(ddiDirectory, @"BuildManifest.plist", error);
+    if (!manifestData) return NO;
+    
+    LockdowndClientHandle *lockdownClient = NULL;
+    ImageMounterHandle *mounterClient = NULL;
+    plist_t chipIDNode = NULL;
+    uint64_t uniqueChipID = 0;
+    BOOL success = NO;
+    
+    IdeviceFfiError *ffiError = lockdownd_connect_rsd(provider->adapter, provider->handshake, &lockdownClient);
+    if (ffiError) {
+        if (error) *error = MakeFFIError(LockdowndConnectFailed, ffiError);
+        goto cleanup;
+    }
+    
+    ffiError = lockdownd_get_value(lockdownClient, "UniqueChipID", NULL, &chipIDNode);
+    if (ffiError) {
+        if (error) *error = MakeFFIError(UniqueChipIDReadFailed, ffiError);
+        goto cleanup;
+    }
+    
+    if (chipIDNode) plist_get_uint_val(chipIDNode, &uniqueChipID);
+    if (uniqueChipID == 0) {
+        if (error) *error = MakeError(UniqueChipIDInvalid);
+        goto cleanup;
+    }
+    
+    ffiError = image_mounter_connect_rsd(provider->adapter, provider->handshake, &mounterClient);
+    if (ffiError) {
+        if (error) *error = MakeFFIError(ImageMounterConnectFailed, ffiError);
+        goto cleanup;
+    }
+    
+    ffiError = image_mounter_mount_personalized_rsd(mounterClient, provider->adapter, provider->handshake, imageData.bytes, imageData.length, trustCacheData.bytes, trustCacheData.length, manifestData.bytes, manifestData.length, NULL, uniqueChipID);
+    if (ffiError) {
+        if (error) *error = MakeFFIError(ModernDDIMountFailed, ffiError);
+        goto cleanup;
+    }
+    
+    success = YES;
+    
+cleanup:
+    if (ffiError) idevice_error_free(ffiError);
+    if (chipIDNode) plist_free(chipIDNode);
+    if (mounterClient) image_mounter_free(mounterClient);
+    if (lockdownClient) lockdownd_client_free(lockdownClient);
+    return success;
+}
+
 BOOL ensureDDIMounted(DeviceProvider *provider, NSError **error) {
     if (!provider || !provider->adapter || !provider->handshake) {
         if (error) *error = MakeError(DeviceProviderCreateFailed);
@@ -520,31 +616,43 @@ BOOL ensureDDIMounted(DeviceProvider *provider, NSError **error) {
     Cryptex1AssetsHandle *assets = NULL;
     IdeviceFfiError *queryError = NULL;
     NSURL *ddiDirectory = nil;
+    NSError *legacyError = nil;
+    BOOL usesCryptexDDI = NO;
+    BOOL cryptexQuerySucceeded = NO;
     BOOL legacyMounted = NO;
     BOOL success = NO;
     
-    queryError = cryptexd_installed_ddi(provider->adapter, provider->handshake, &installedCryptex);
-    if (installedCryptex) {
-        success = YES;
-        goto cleanup;
+    if (deviceUsesCryptexDDI()) {
+        usesCryptexDDI = YES;
+        queryError = cryptexd_installed_ddi(provider->adapter, provider->handshake, &installedCryptex);
+        cryptexQuerySucceeded = queryError == NULL;
+        if (cryptexQuerySucceeded && installedCryptex) {
+            success = YES;
+            goto cleanup;
+        }
     }
     
-    if (isLegacyDDIMounted(provider, &legacyMounted) && legacyMounted) {
-        success = YES;
-        goto cleanup;
-    }
-    
-    if (queryError) {
-        if (error) *error = MakeError(DDIMountStateQueryFailed);
+    if (isLegacyDDIMounted(provider, &legacyMounted, &legacyError)) {
+        if (legacyMounted) {
+            success = YES;
+            goto cleanup;
+        }
+    } else if (!cryptexQuerySucceeded) {
+        if (error) *error = queryError ? MakeFFIError(DDIMountStateQueryFailed, queryError) : legacyError;
         goto cleanup;
     }
     
     ddiDirectory = ddiDirectoryURL(error);
     if (!ddiDirectory) goto cleanup;
     
+    if (!usesCryptexDDI) {
+        success = mountPersonalizedDDI(provider, ddiDirectory, error);
+        goto cleanup;
+    }
+    
     IdeviceFfiError *ffiError = cryptex1_assets_load(ddiDirectory.fileSystemRepresentation, &assets);
     if (ffiError) {
-        if (error) *error = MakeError(DDIFileReadFailed);
+        if (error) *error = MakeFFIError(DDIFileReadFailed, ffiError);
         idevice_error_free(ffiError);
         goto cleanup;
     }
@@ -556,7 +664,7 @@ BOOL ensureDDIMounted(DeviceProvider *provider, NSError **error) {
     
     ffiError = cryptexd_install_ddi(provider->adapter, provider->handshake, assets, NULL);
     if (ffiError) {
-        if (error) *error = MakeError(ModernDDIMountFailed);
+        if (error) *error = MakeFFIError(ModernDDIMountFailed, ffiError);
         idevice_error_free(ffiError);
         goto cleanup;
     }
